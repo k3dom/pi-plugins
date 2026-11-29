@@ -396,6 +396,30 @@ describe('stream', () => {
     assert.include(received.args.join(' '), `--session-id ${sessionId}`)
   })
 
+  it('sends the whole conversation and system prompt on each request of a session', async () => {
+    const options = { sessionId: randomUUID() }
+    const first = await run(
+      [reply('msg_1', 'Hello')],
+      { systemPrompt: 'Be terse.', messages: [user('Hi')] },
+      options,
+    )
+    const { received, body } = await run(
+      [reply('msg_2', 'Bye')],
+      {
+        systemPrompt: 'Be terse.',
+        messages: [user('Hi'), first.message, user('Bye')],
+      },
+      options,
+    )
+
+    assert.strictEqual(received.systemPrompt, 'Be terse.')
+    expect(body).toMatchObject({
+      messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+    })
+    assert.doesNotHaveAnyKeys(body, ['thread'])
+    assert.notInclude(received.env['ANTHROPIC_BETAS'] ?? '', 'thread')
+  })
+
   it('passes Claude Code a conversation beyond the limits of settings files and the environment', async () => {
     const contents = 'x'.repeat(3 * 1024 * 1024)
     const { message, body } = await run([reply('msg_1', 'Done')], {

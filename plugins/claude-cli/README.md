@@ -33,7 +33,8 @@ with pi:
   Claude Code's built-in tools and MCP servers stay off.
 - **pi's session.** pi keeps the conversation, compaction, retries and thinking
   level. The requests of a pi session share one Claude Code session ID, but Claude
-  Code stores nothing.
+  Code stores nothing. Each request carries the whole conversation, because pi's
+  Anthropic message threads stay off.
 - **pi's prompt caching.** The conversation, tools, thinking settings and cache
   breakpoints are those of pi's Anthropic provider, so each request reads the earlier
   conversation from cache. On models that support it, a change to the system prompt
