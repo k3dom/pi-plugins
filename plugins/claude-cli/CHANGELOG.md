@@ -1,5 +1,14 @@
 # @pi-plugins/claude-cli
 
+## 0.4.2
+
+### Patch Changes
+
+- 16e8941: Bundle Effect 4.1.5 instead of 4.1.4 and build against pi 1.6.0.
+- dca1759: Fix the second request of a session failing on pi 1.6 and later with "the request does not
+  match the stored Thread". Pi's Anthropic message threads are now off for `claude-cli`
+  models, so each request sends Claude Code the whole conversation, system prompt and tools.
+
 ## 0.4.1
 
 ### Patch Changes
