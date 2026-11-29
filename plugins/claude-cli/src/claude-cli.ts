@@ -525,7 +525,12 @@ export function stream(
     {
       ...model,
       api: 'anthropic-messages',
-      compat: model.compat as AnthropicMessagesCompat | undefined,
+      compat: {
+        ...(model.compat as AnthropicMessagesCompat | undefined),
+        // A thread request leaves out the system prompt, tools and earlier
+        // messages, which Claude Code needs to build its own request.
+        supportsMessageThreads: false,
+      },
     },
     context,
     {
