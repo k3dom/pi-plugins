@@ -1,5 +1,11 @@
 # @pi-plugins/subagent
 
+## 0.4.5
+
+### Patch Changes
+
+- 9ab3f59: Bundle Effect 4.1.7 instead of 4.1.5 and build against pi 1.7.0.
+
 ## 0.4.4
 
 ### Patch Changes

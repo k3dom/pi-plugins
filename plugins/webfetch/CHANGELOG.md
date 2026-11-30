@@ -1,5 +1,11 @@
 # @pi-plugins/webfetch
 
+## 0.3.6
+
+### Patch Changes
+
+- 9ab3f59: Bundle Effect 4.1.7 instead of 4.1.5 and build against pi 1.7.0.
+
 ## 0.3.5
 
 ### Patch Changes
