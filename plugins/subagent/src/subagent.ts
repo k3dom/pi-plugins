@@ -273,7 +273,7 @@ export class Subagent extends Context.Service<Subagent>()(
           const execName = String.toLowerCase(path.basename(process.execPath))
           const invocation =
             script &&
-            !String.startsWith('/$bunfs/root/')(script) &&
+            !String.startsWith(script, '/$bunfs/root/') &&
             (yield* fs.exists(script).pipe(Effect.orElseSucceed(() => false)))
               ? { command: process.execPath, args: [script, ...args] }
               : /^(node|bun)(\.exe)?$/.test(execName)

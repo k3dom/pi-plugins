@@ -103,12 +103,12 @@ export function render(report: Report, theme: Theme): string {
         pipe(Option.fromNullishOr(row.note), Option.filter(String.isNonEmpty)),
       ])
 
-      const label = theme.fg('dim', String.padEnd(labelWidth)(`${row.label}:`))
+      const label = theme.fg('dim', String.padEnd(`${row.label}:`, labelWidth))
       if (!Predicate.isNumber(row.percent)) {
         lines.push(`${label} ${Array.join(details, ', ')}`)
         continue
       }
-      const percent = String.padStart(5)(`${Math.round(row.percent)}%`)
+      const percent = String.padStart(`${Math.round(row.percent)}%`, 5)
       const suffix = Array.isReadonlyArrayNonEmpty(details)
         ? ` ${theme.fg('dim', `(${Array.join(details, ', ')})`)}`
         : ''

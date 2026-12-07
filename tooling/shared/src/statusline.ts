@@ -69,7 +69,7 @@ export function setSegment(
 
       const line =
         String.isNonEmpty(right) && gap >= minGap
-          ? `${left}${String.repeat(gap)(' ')}${right}`
+          ? `${left}${String.repeat(' ', gap)}${right}`
           : pipe(
               [left, right],
               Array.filter(String.isNonEmpty),
@@ -79,7 +79,7 @@ export function setSegment(
               Array.join(''),
             )
 
-      return [String.repeat(margin)(' ') + theme.fg('dim', line)]
+      return [String.repeat(' ', margin) + theme.fg('dim', line)]
     },
   }))
 }

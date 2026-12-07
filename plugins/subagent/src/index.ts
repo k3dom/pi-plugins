@@ -295,7 +295,7 @@ export default function subagent(pi: ExtensionAPI) {
         metadata,
         Array.map(
           ([label, value]) =>
-            theme.fg('dim', String.padEnd(METADATA_LABEL_WIDTH)(label)) +
+            theme.fg('dim', String.padEnd(label, METADATA_LABEL_WIDTH)) +
             theme.fg('muted', value),
         ),
         Array.join('\n'),
