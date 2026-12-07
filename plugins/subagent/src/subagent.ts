@@ -11,6 +11,7 @@ import {
   Filter,
   Layer,
   Match,
+  Number,
   Option,
   Path,
   pipe,
@@ -165,8 +166,6 @@ const AssistantMessageEnd = Schema.Struct({
   }),
 })
 
-export type Message = (typeof AssistantMessageEnd.Type)['message']
-
 const Event = Schema.fromJsonString(
   Schema.Union([
     Schema.Struct({ type: Schema.Literal('session'), id: Schema.String }),
@@ -179,6 +178,8 @@ type State = {
   readonly stopReason?: string | undefined
   readonly errorMessage?: string | undefined
 }
+
+type Message = (typeof AssistantMessageEnd.Type)['message']
 
 function foldMessage(state: State, message: Message): State {
   const { result } = state
@@ -235,7 +236,14 @@ export class Subagent extends Context.Service<Subagent>()(
           readonly cwd?: string | undefined
           readonly tools?: ReadonlyArray<string> | undefined
           readonly onSession?: ((sessionId: string) => void) | undefined
-          readonly onMessage?: ((message: Message) => void) | undefined
+          /** Each turn's usage, under the model that answered it. */
+          readonly onUsage?:
+            | ((record: {
+                readonly provider: string
+                readonly model: string
+                readonly usage: Message['usage'] & { readonly totalTokens: number }
+              }) => void)
+            | undefined
         }) {
           // `--exclude-tools subagent` keeps children from spawning their own.
           const args = [
@@ -325,7 +333,22 @@ export class Subagent extends Context.Service<Subagent>()(
                       result: { ...previous.result, sessionId: event.id },
                     }
                   }
-                  options.onMessage?.(event.message)
+                  const { message } = event
+                  options.onUsage?.({
+                    provider: message.provider,
+                    model: message.responseModel ?? message.model,
+                    usage: {
+                      ...message.usage,
+                      totalTokens:
+                        message.usage.totalTokens ??
+                        Number.sumAll([
+                          message.usage.input,
+                          message.usage.output,
+                          message.usage.cacheRead,
+                          message.usage.cacheWrite,
+                        ]),
+                    },
+                  })
                   return foldMessage(previous, event.message)
                 }),
             ),

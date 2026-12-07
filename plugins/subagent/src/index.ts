@@ -179,23 +179,10 @@ export default function subagent(pi: ExtensionAPI) {
             },
             // Under the child's own model in `/session`, and still counted when
             // the run is aborted.
-            onMessage: (message) => {
-              const { usage } = message
+            onUsage: (record) => {
               pi.appendUsage({
                 kind: 'subagent',
-                provider: message.provider,
-                model: message.responseModel ?? message.model,
-                usage: {
-                  ...usage,
-                  totalTokens:
-                    usage.totalTokens ??
-                    Number.sumAll([
-                      usage.input,
-                      usage.output,
-                      usage.cacheRead,
-                      usage.cacheWrite,
-                    ]),
-                },
+                ...record,
                 note: params.description,
               })
             },
