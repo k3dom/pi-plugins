@@ -1,5 +1,15 @@
 # @pi-plugins/claude-cli
 
+## 0.4.4
+
+### Patch Changes
+
+- 83cab34: Bundle Effect 4.2.0 instead of 4.1.7 and build against pi 1.8.0.
+- 822ba53: When a signal kills Claude Code before it responds, the error shows what Claude
+  Code wrote to stderr, or names the signal, instead of a generic process error.
+- a348075: Include `CHANGELOG.md` in the npm package, so pi shows what changed after an
+  update.
+
 ## 0.4.3
 
 ### Patch Changes

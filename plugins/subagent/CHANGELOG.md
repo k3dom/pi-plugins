@@ -1,5 +1,22 @@
 # @pi-plugins/subagent
 
+## 0.5.0
+
+### Minor Changes
+
+- b670388: Record the subagent's usage under the model it ran on, turn by turn. `/session`
+  now lists its cost under that model instead of "Tools/summaries", the footer
+  counts it while the subagent runs, and an aborted run's usage is no longer lost.
+  This needs pi 1.8.0 or later.
+
+### Patch Changes
+
+- 83cab34: Bundle Effect 4.2.0 instead of 4.1.7 and build against pi 1.8.0.
+- a348075: Include `CHANGELOG.md` in the npm package, so pi shows what changed after an
+  update.
+- 822ba53: When a signal kills the subagent's pi process, the result names the signal and
+  keeps the output, usage and session ID collected up to then.
+
 ## 0.4.5
 
 ### Patch Changes
