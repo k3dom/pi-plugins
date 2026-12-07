@@ -121,6 +121,9 @@ const AssistantMessageEnd = Schema.Struct({
   type: Schema.Literal('message_end'),
   message: Schema.Struct({
     role: Schema.Literal('assistant'),
+    provider: Schema.String,
+    model: Schema.String,
+    responseModel: Schema.optional(Schema.String),
     content: Schema.Array(
       Schema.Struct({
         type: Schema.String,
@@ -132,6 +135,9 @@ const AssistantMessageEnd = Schema.Struct({
       output: NumberOrZero,
       cacheRead: NumberOrZero,
       cacheWrite: NumberOrZero,
+      cacheWrite1h: Schema.optional(Schema.Number),
+      reasoning: Schema.optional(Schema.Number),
+      imageOutput: Schema.optional(Schema.Number),
       totalTokens: Schema.optional(Schema.Number),
       cost: Schema.Struct({
         input: NumberOrZero,
@@ -139,12 +145,15 @@ const AssistantMessageEnd = Schema.Struct({
         cacheRead: NumberOrZero,
         cacheWrite: NumberOrZero,
         total: NumberOrZero,
+        totalFromProvider: Schema.optional(Schema.Boolean),
       }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
     }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
     stopReason: Schema.optional(Schema.String),
     errorMessage: Schema.optional(Schema.String),
   }),
 })
+
+export type Message = (typeof AssistantMessageEnd.Type)['message']
 
 const Event = Schema.fromJsonString(
   Schema.Union([
@@ -159,10 +168,7 @@ type State = {
   readonly errorMessage?: string | undefined
 }
 
-function foldMessage(
-  state: State,
-  message: (typeof AssistantMessageEnd.Type)['message'],
-): State {
+function foldMessage(state: State, message: Message): State {
   const { result } = state
   const { usage } = message
   const text = pipe(
@@ -217,6 +223,7 @@ export class Subagent extends Context.Service<Subagent>()(
           readonly cwd?: string | undefined
           readonly tools?: ReadonlyArray<string> | undefined
           readonly onSession?: ((sessionId: string) => void) | undefined
+          readonly onMessage?: ((message: Message) => void) | undefined
         }) {
           // `--exclude-tools subagent` keeps children from spawning their own.
           const args = [
@@ -306,6 +313,7 @@ export class Subagent extends Context.Service<Subagent>()(
                       result: { ...previous.result, sessionId: event.id },
                     }
                   }
+                  options.onMessage?.(event.message)
                   return foldMessage(previous, event.message)
                 }),
             ),

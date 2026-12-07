@@ -162,7 +162,7 @@ export default function subagent(pi: ExtensionAPI) {
         const cwd =
           params.cwd === undefined ? ctx.cwd : path.resolve(ctx.cwd, params.cwd)
 
-        const toolResult = yield* runner
+        return yield* runner
           .run({
             prompt: params.prompt,
             name: params.description,
@@ -175,6 +175,28 @@ export default function subagent(pi: ExtensionAPI) {
               onUpdate?.({
                 content: [{ type: 'text', text: '' }],
                 details: { ...Subagent.emptyResult, sessionId, model, cwd },
+              })
+            },
+            // Under the child's own model in `/session`, and still counted when
+            // the run is aborted.
+            onMessage: (message) => {
+              const { usage } = message
+              pi.appendUsage({
+                kind: 'subagent',
+                provider: message.provider,
+                model: message.responseModel ?? message.model,
+                usage: {
+                  ...usage,
+                  totalTokens:
+                    usage.totalTokens ??
+                    Number.sumAll([
+                      usage.input,
+                      usage.output,
+                      usage.cacheRead,
+                      usage.cacheWrite,
+                    ]),
+                },
+                note: params.description,
               })
             },
           })
@@ -227,20 +249,6 @@ export default function subagent(pi: ExtensionAPI) {
               }),
             ),
           )
-
-        const { input, output, cacheRead, cacheWrite, cost } =
-          toolResult.details.usage
-        return {
-          ...toolResult,
-          usage: {
-            input,
-            output,
-            cacheRead,
-            cacheWrite,
-            totalTokens: Number.sumAll([input, output, cacheRead, cacheWrite]),
-            cost,
-          },
-        }
       }).pipe(Effect.provide([Subagent.layer, NodePath.layer]))
 
       return await Run.tool(program, { signal })

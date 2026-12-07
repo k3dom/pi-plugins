@@ -5,6 +5,8 @@ Delegate a self-contained task to a separate
 
 ## Install
 
+Needs pi 1.8.0 or later.
+
 ```bash
 pi install npm:@pi-plugins/subagent
 ```
