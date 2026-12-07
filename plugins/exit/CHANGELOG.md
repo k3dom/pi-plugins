@@ -1,5 +1,13 @@
 # @pi-plugins/exit
 
+## 0.1.8
+
+### Patch Changes
+
+- 83cab34: Bundle Effect 4.2.0 instead of 4.1.7 and build against pi 1.8.0.
+- a348075: Include `CHANGELOG.md` in the npm package, so pi shows what changed after an
+  update.
+
 ## 0.1.7
 
 ### Patch Changes

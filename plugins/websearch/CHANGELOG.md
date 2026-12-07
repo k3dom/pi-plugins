@@ -1,5 +1,17 @@
 # @pi-plugins/websearch
 
+## 0.2.6
+
+### Patch Changes
+
+- 83cab34: Bundle Effect 4.2.0 instead of 4.1.7 and build against pi 1.8.0.
+- d1b16d6: When a rate-limited server asks to retry after more than 5 seconds (usage) or 10
+  seconds (webfetch, websearch), fail right away with its response. Before, the
+  plugin waited, and a long wait ended in a timeout error instead of the rate
+  limit.
+- a348075: Include `CHANGELOG.md` in the npm package, so pi shows what changed after an
+  update.
+
 ## 0.2.5
 
 ### Patch Changes
