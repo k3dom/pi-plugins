@@ -32,12 +32,12 @@ export const make = Effect.fnUntraced(function* (lockPath: string) {
       ),
     )
     if (stale) {
-      yield* fs.remove(lockPath, { recursive: true })
+      yield* fs.remove(lockPath)
     }
   }, Effect.ignore)
 
   const acquire = Effect.acquireRelease(fs.makeDirectory(lockPath), () =>
-    fs.remove(lockPath, { recursive: true }).pipe(Effect.ignore),
+    fs.remove(lockPath).pipe(Effect.ignore),
   ).pipe(
     Effect.tapError((error) =>
       error.reason._tag === 'AlreadyExists' ? breakIfStale() : Effect.void,
