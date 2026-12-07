@@ -59,10 +59,13 @@ export class NoResponseError extends Schema.TaggedError<NoResponseError>()(
   'NoResponseError',
   {
     exitCode: Schema.optional(Schema.Number),
-    signal: Schema.optional(Schema.String),
     result: Schema.optional(Schema.String),
   },
 ) {}
+
+export class SignalError extends Schema.TaggedError<SignalError>()('SignalError', {
+  signal: Schema.String,
+}) {}
 
 export class UsageCreditsChargedError extends Schema.TaggedError<UsageCreditsChargedError>()(
   'UsageCreditsChargedError',
@@ -94,6 +97,7 @@ export class ClaudeCliError extends Schema.TaggedError<ClaudeCliError>()(
       RejectedError,
       AbortedError,
       NoResponseError,
+      SignalError,
       UsageCreditsChargedError,
       UsageCreditsRequiredError,
       ProcessError,
@@ -111,12 +115,12 @@ export class ClaudeCliError extends Schema.TaggedError<ClaudeCliError>()(
       // What pi's Anthropic provider reports for an aborted request, which pi
       // shows as an abort rather than an error.
       AbortedError: () => 'Request was aborted',
-      NoResponseError: ({ exitCode, signal, result }) =>
+      NoResponseError: ({ exitCode, result }) =>
         result ||
         String.trim(this.stderr ?? '') ||
-        (signal === undefined
-          ? `Claude Code exited with code ${exitCode}.`
-          : `Claude Code was killed by ${signal}.`),
+        `Claude Code exited with code ${exitCode}.`,
+      SignalError: ({ signal }) =>
+        String.trim(this.stderr ?? '') || `Claude Code was killed by ${signal}.`,
       // Pi does not retry errors that mention billing.
       UsageCreditsChargedError: () =>
         'Claude Code charged this response to your Claude usage credits instead of your plan limits, so pi stopped to avoid further billing. To stay on your plan limits, turn off usage credits at claude.ai/settings/usage. To keep using credits, set PI_CLAUDE_CLI_ALLOW_USAGE_CREDITS=1 and restart pi.',
@@ -462,11 +466,10 @@ export class ClaudeCli extends Context.Service<ClaudeCli>()(
               Effect.gen(function* () {
                 const exitStatus = yield* claude.exitStatus
                 return yield* new ClaudeCliError({
-                  reason: new NoResponseError(
+                  reason:
                     exitStatus._tag === 'Exited'
-                      ? { exitCode: exitStatus.code }
-                      : { signal: exitStatus.signal },
-                  ),
+                      ? new NoResponseError({ exitCode: exitStatus.code })
+                      : new SignalError({ signal: exitStatus.signal }),
                   stderr: yield* Fiber.join(stderrTail),
                 })
               }),
