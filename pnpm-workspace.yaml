@@ -1,9 +1,16 @@
 packages:
   - plugins/*
   - tooling/*
-allowBuilds:
-  '@google/genai': false
-  esbuild: false
-  koffi: false
-  msgpackr-extract: false
-  protobufjs: false
+permissions:
+  '@google/genai':
+    build: false
+  esbuild:
+    build: false
+  koffi:
+    build: false
+  msgpackr-extract:
+    build: false
+  protobufjs:
+    build: false
+  tsdown:
+    skills: false
