@@ -63,6 +63,10 @@ export class NoResponseError extends Schema.TaggedError<NoResponseError>()(
   },
 ) {}
 
+export class SignalError extends Schema.TaggedError<SignalError>()('SignalError', {
+  signal: Schema.String,
+}) {}
+
 export class UsageCreditsChargedError extends Schema.TaggedError<UsageCreditsChargedError>()(
   'UsageCreditsChargedError',
   {},
@@ -93,6 +97,7 @@ export class ClaudeCliError extends Schema.TaggedError<ClaudeCliError>()(
       RejectedError,
       AbortedError,
       NoResponseError,
+      SignalError,
       UsageCreditsChargedError,
       UsageCreditsRequiredError,
       ProcessError,
@@ -114,6 +119,8 @@ export class ClaudeCliError extends Schema.TaggedError<ClaudeCliError>()(
         result ||
         String.trim(this.stderr ?? '') ||
         `Claude Code exited with code ${exitCode}.`,
+      SignalError: ({ signal }) =>
+        String.trim(this.stderr ?? '') || `Claude Code was killed by ${signal}.`,
       // Pi does not retry errors that mention billing.
       UsageCreditsChargedError: () =>
         'Claude Code charged this response to your Claude usage credits instead of your plan limits, so pi stopped to avoid further billing. To stay on your plan limits, turn off usage credits at claude.ai/settings/usage. To keep using credits, set PI_CLAUDE_CLI_ALLOW_USAGE_CREDITS=1 and restart pi.',
@@ -457,9 +464,12 @@ export class ClaudeCli extends Context.Service<ClaudeCli>()(
           Stream.concat(
             Stream.fromEffect(
               Effect.gen(function* () {
-                const exitCode = yield* claude.exitCode
+                const exitStatus = yield* claude.exitStatus
                 return yield* new ClaudeCliError({
-                  reason: new NoResponseError({ exitCode }),
+                  reason:
+                    exitStatus._tag === 'Exited'
+                      ? new NoResponseError({ exitCode: exitStatus.code })
+                      : new SignalError({ signal: exitStatus.signal }),
                   stderr: yield* Fiber.join(stderrTail),
                 })
               }),

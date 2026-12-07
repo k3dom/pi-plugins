@@ -11,6 +11,7 @@ import {
   Filter,
   Layer,
   Match,
+  Number,
   Option,
   Path,
   pipe,
@@ -71,6 +72,10 @@ export class ExitCodeError extends Schema.TaggedError<ExitCodeError>()(
   { exitCode: Schema.Number },
 ) {}
 
+export class SignalError extends Schema.TaggedError<SignalError>()('SignalError', {
+  signal: Schema.String,
+}) {}
+
 export class NoOutputError extends Schema.TaggedError<NoOutputError>()(
   'NoOutputError',
   {},
@@ -90,7 +95,13 @@ export class ProcessError extends Schema.TaggedError<ProcessError>()(
 export class SubagentError extends Schema.TaggedError<SubagentError>()(
   'SubagentError',
   {
-    reason: Schema.Union([StopError, ExitCodeError, NoOutputError, ProcessError]),
+    reason: Schema.Union([
+      StopError,
+      ExitCodeError,
+      SignalError,
+      NoOutputError,
+      ProcessError,
+    ]),
     stderr: Schema.optional(Schema.String),
     result: Result,
   },
@@ -105,6 +116,8 @@ export class SubagentError extends Schema.TaggedError<SubagentError>()(
         `run stopped (${stopReason})`,
       ExitCodeError: ({ exitCode }) =>
         stderr || this.result.output || `pi exited with code ${exitCode}`,
+      SignalError: ({ signal }) =>
+        `pi was killed by ${signal}` + (stderr ? `\nstderr: ${stderr}` : ''),
       NoOutputError: () =>
         'Subagent produced no assistant messages (unexpected or empty JSON event stream)' +
         (stderr ? `\nstderr: ${stderr}` : ''),
@@ -121,6 +134,9 @@ const AssistantMessageEnd = Schema.Struct({
   type: Schema.Literal('message_end'),
   message: Schema.Struct({
     role: Schema.Literal('assistant'),
+    provider: Schema.String,
+    model: Schema.String,
+    responseModel: Schema.optional(Schema.String),
     content: Schema.Array(
       Schema.Struct({
         type: Schema.String,
@@ -132,6 +148,9 @@ const AssistantMessageEnd = Schema.Struct({
       output: NumberOrZero,
       cacheRead: NumberOrZero,
       cacheWrite: NumberOrZero,
+      cacheWrite1h: Schema.optional(Schema.Number),
+      reasoning: Schema.optional(Schema.Number),
+      imageOutput: Schema.optional(Schema.Number),
       totalTokens: Schema.optional(Schema.Number),
       cost: Schema.Struct({
         input: NumberOrZero,
@@ -139,6 +158,7 @@ const AssistantMessageEnd = Schema.Struct({
         cacheRead: NumberOrZero,
         cacheWrite: NumberOrZero,
         total: NumberOrZero,
+        totalFromProvider: Schema.optional(Schema.Boolean),
       }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
     }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
     stopReason: Schema.optional(Schema.String),
@@ -159,10 +179,9 @@ type State = {
   readonly errorMessage?: string | undefined
 }
 
-function foldMessage(
-  state: State,
-  message: (typeof AssistantMessageEnd.Type)['message'],
-): State {
+type Message = (typeof AssistantMessageEnd.Type)['message']
+
+function foldMessage(state: State, message: Message): State {
   const { result } = state
   const { usage } = message
   const text = pipe(
@@ -217,6 +236,14 @@ export class Subagent extends Context.Service<Subagent>()(
           readonly cwd?: string | undefined
           readonly tools?: ReadonlyArray<string> | undefined
           readonly onSession?: ((sessionId: string) => void) | undefined
+          /** Each turn's usage, under the model that answered it. */
+          readonly onUsage?:
+            | ((record: {
+                readonly provider: string
+                readonly model: string
+                readonly usage: Message['usage'] & { readonly totalTokens: number }
+              }) => void)
+            | undefined
         }) {
           // `--exclude-tools subagent` keeps children from spawning their own.
           const args = [
@@ -254,7 +281,7 @@ export class Subagent extends Context.Service<Subagent>()(
           const execName = String.toLowerCase(path.basename(process.execPath))
           const invocation =
             script &&
-            !String.startsWith('/$bunfs/root/')(script) &&
+            !String.startsWith(script, '/$bunfs/root/') &&
             (yield* fs.exists(script).pipe(Effect.orElseSucceed(() => false)))
               ? { command: process.execPath, args: [script, ...args] }
               : /^(node|bun)(\.exe)?$/.test(execName)
@@ -306,12 +333,28 @@ export class Subagent extends Context.Service<Subagent>()(
                       result: { ...previous.result, sessionId: event.id },
                     }
                   }
+                  const { message } = event
+                  options.onUsage?.({
+                    provider: message.provider,
+                    model: message.responseModel ?? message.model,
+                    usage: {
+                      ...message.usage,
+                      totalTokens:
+                        message.usage.totalTokens ??
+                        Number.sumAll([
+                          message.usage.input,
+                          message.usage.output,
+                          message.usage.cacheRead,
+                          message.usage.cacheWrite,
+                        ]),
+                    },
+                  })
                   return foldMessage(previous, event.message)
                 }),
             ),
           )
 
-          const exitCode = yield* handle.exitCode
+          const exitStatus = yield* handle.exitStatus
           const stderr = yield* Fiber.join(stderrFiber)
           const result = {
             ...state.result,
@@ -328,9 +371,16 @@ export class Subagent extends Context.Service<Subagent>()(
               result,
             })
           }
-          if (exitCode !== 0) {
+          if (exitStatus._tag === 'Signaled') {
             return yield* new SubagentError({
-              reason: new ExitCodeError({ exitCode }),
+              reason: new SignalError({ signal: exitStatus.signal }),
+              stderr,
+              result,
+            })
+          }
+          if (exitStatus.code !== 0) {
+            return yield* new SubagentError({
+              reason: new ExitCodeError({ exitCode: exitStatus.code }),
               stderr,
               result,
             })

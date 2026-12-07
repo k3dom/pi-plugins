@@ -182,7 +182,10 @@ export class UsageService extends Context.Service<UsageService>()(
         HttpClient.filterStatusOk,
         HttpClient.retryTransient({
           times: 3,
-          schedule: Schedule.jittered(Schedule.exponential('1 second')),
+          // Fails with the 429 rather than waiting out a long Retry-After.
+          schedule: Schedule.jittered(Schedule.exponential('1 second')).pipe(
+            Schedule.while(HttpClient.retryAfterAtMost('5 seconds')),
+          ),
         }),
       )
 

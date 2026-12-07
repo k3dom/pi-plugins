@@ -218,7 +218,7 @@ export function wrapFetch(
     const body = init?.body
     if (
       !Predicate.isString(body) ||
-      !String.includes(Constants.CCH_PLACEHOLDER)(body)
+      !String.includes(body, Constants.CCH_PLACEHOLDER)
     ) {
       return base(input, init)
     }

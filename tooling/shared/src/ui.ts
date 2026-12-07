@@ -76,7 +76,7 @@ export class ExpandableText implements Component {
     readonly theme: Theme
     readonly truncation?: TruncationResult
   }) {
-    const body = String.replace(/\n+$/, '')(content)
+    const body = String.replace(content, /\n+$/, '')
     this.parts = [
       new Text(header, 0, 0),
       String.isNonEmpty(body)

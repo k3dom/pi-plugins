@@ -18,7 +18,7 @@ export function sanitize(text: string): string {
             '@earendil-works/pi-coding-agent',
             'badlogic/pi-mono',
           ],
-          (anchor) => String.includes(anchor)(paragraph),
+          (anchor) => String.includes(paragraph, anchor),
         ),
     ),
     Array.join('\n\n'),

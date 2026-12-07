@@ -60,7 +60,10 @@ export const layer = Layer.effect(
       ),
       HttpClient.retryTransient({
         times: 2,
-        schedule: Schedule.jittered(Schedule.exponential('1 second')),
+        // Fails with the 429 rather than waiting out a long Retry-After.
+        schedule: Schedule.jittered(Schedule.exponential('1 second')).pipe(
+          Schedule.while(HttpClient.retryAfterAtMost('10 seconds')),
+        ),
       }),
       HttpClient.filterStatusOk,
     )
