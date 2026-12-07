@@ -42,6 +42,8 @@ type Reply = {
   lines: Array<unknown>
   delayMs?: number
   exitCode?: number
+  killSignal?: NodeJS.Signals
+  stderr?: string
   settingsError?: string
 }
 
@@ -573,6 +575,35 @@ describe('stream', () => {
     expect(message).toMatchObject({
       stopReason: 'stop',
       content: [{ type: 'text', text: 'Hello' }],
+    })
+  })
+
+  it('reports what Claude Code wrote to stderr when a signal kills it', async () => {
+    const { message } = await run(
+      [
+        {
+          lines: [],
+          stderr: 'FATAL ERROR: heap out of memory',
+          killSignal: 'SIGKILL',
+        },
+      ],
+      { messages: [user('Hi')] },
+    )
+
+    expect(message).toMatchObject({
+      stopReason: 'error',
+      errorMessage: 'FATAL ERROR: heap out of memory',
+    })
+  })
+
+  it('names the signal that killed Claude Code', async () => {
+    const { message } = await run([{ lines: [], killSignal: 'SIGKILL' }], {
+      messages: [user('Hi')],
+    })
+
+    expect(message).toMatchObject({
+      stopReason: 'error',
+      errorMessage: 'Claude Code was killed by SIGKILL.',
     })
   })
 

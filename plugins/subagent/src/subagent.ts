@@ -71,6 +71,10 @@ export class ExitCodeError extends Schema.TaggedError<ExitCodeError>()(
   { exitCode: Schema.Number },
 ) {}
 
+export class SignalError extends Schema.TaggedError<SignalError>()('SignalError', {
+  signal: Schema.String,
+}) {}
+
 export class NoOutputError extends Schema.TaggedError<NoOutputError>()(
   'NoOutputError',
   {},
@@ -90,7 +94,13 @@ export class ProcessError extends Schema.TaggedError<ProcessError>()(
 export class SubagentError extends Schema.TaggedError<SubagentError>()(
   'SubagentError',
   {
-    reason: Schema.Union([StopError, ExitCodeError, NoOutputError, ProcessError]),
+    reason: Schema.Union([
+      StopError,
+      ExitCodeError,
+      SignalError,
+      NoOutputError,
+      ProcessError,
+    ]),
     stderr: Schema.optional(Schema.String),
     result: Result,
   },
@@ -105,6 +115,8 @@ export class SubagentError extends Schema.TaggedError<SubagentError>()(
         `run stopped (${stopReason})`,
       ExitCodeError: ({ exitCode }) =>
         stderr || this.result.output || `pi exited with code ${exitCode}`,
+      SignalError: ({ signal }) =>
+        `pi was killed by ${signal}` + (stderr ? `\nstderr: ${stderr}` : ''),
       NoOutputError: () =>
         'Subagent produced no assistant messages (unexpected or empty JSON event stream)' +
         (stderr ? `\nstderr: ${stderr}` : ''),
@@ -319,7 +331,7 @@ export class Subagent extends Context.Service<Subagent>()(
             ),
           )
 
-          const exitCode = yield* handle.exitCode
+          const exitStatus = yield* handle.exitStatus
           const stderr = yield* Fiber.join(stderrFiber)
           const result = {
             ...state.result,
@@ -336,9 +348,16 @@ export class Subagent extends Context.Service<Subagent>()(
               result,
             })
           }
-          if (exitCode !== 0) {
+          if (exitStatus._tag === 'Signaled') {
             return yield* new SubagentError({
-              reason: new ExitCodeError({ exitCode }),
+              reason: new SignalError({ signal: exitStatus.signal }),
+              stderr,
+              result,
+            })
+          }
+          if (exitStatus.code !== 0) {
+            return yield* new SubagentError({
+              reason: new ExitCodeError({ exitCode: exitStatus.code }),
               stderr,
               result,
             })

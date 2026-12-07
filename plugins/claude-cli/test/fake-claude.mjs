@@ -1,9 +1,11 @@
 // Stands in for the `claude` CLI. It answers its input with the lines of the
 // next reply in FAKE_CLAUDE_REPLIES, `delayMs` apart, and records what it was
 // given to FAKE_CLAUDE_LOG. It adds its pid to FAKE_CLAUDE_LOG.started when it
-// starts and to FAKE_CLAUDE_LOG.stopped when it is stopped. Like the real CLI,
-// it applies settings from control requests, refuses them with the reply's
-// `settingsError`, and keeps running until it is stopped.
+// starts and to FAKE_CLAUDE_LOG.stopped when it is stopped. It writes the
+// reply's `stderr`, then exits with its `exitCode` or kills itself with its
+// `killSignal`. Like the real CLI, it applies settings from control requests,
+// refuses them with the reply's `settingsError`, and keeps running until it is
+// stopped.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -55,8 +57,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   reply.lines.forEach((next, index) =>
     setTimeout(() => print(next), index * delayMs),
   )
+  if (reply.stderr !== undefined) {
+    process.stderr.write(reply.stderr)
+  }
   if (reply.exitCode !== undefined) {
     setTimeout(() => process.exit(reply.exitCode), reply.lines.length * delayMs)
+  }
+  if (reply.killSignal !== undefined) {
+    setTimeout(
+      () => process.kill(process.pid, reply.killSignal),
+      reply.lines.length * delayMs,
+    )
   }
 })
 setInterval(() => {}, 1000)
