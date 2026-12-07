@@ -39,7 +39,7 @@ export class WebFetch extends Context.Service<WebFetch>()(
         HttpClient.filterStatusOk,
         HttpClient.retryTransient({
           times: 3,
-          // A longer Retry-After would sleep through the request's timeout.
+          // Fails with the 429 rather than waiting out a long Retry-After.
           schedule: Schedule.jittered(Schedule.exponential('1 second')).pipe(
             Schedule.while(HttpClient.retryAfterAtMost('10 seconds')),
           ),
