@@ -1,6 +1,6 @@
-// `withTicks` (`src/api/v1/with-ticks.ts`): on a real binding of a contract with ticks (Chord's), a reference granted
-// every tick named comes back as it is, typed with the members those ticks give (through the ticks they give too); one
-// lacking any of them, or no reference, is `undefined`. In the types: a granted tick's members are there (not
+// `withTicks` (`src/api/v1/shared/with-ticks.ts`): on a real binding of a contract with ticks (Chord's), a reference
+// granted every tick named comes back as it is, typed with the members those ticks give (through the ticks they give
+// too); one lacking any of them, or no reference, is `undefined`. In the types: a granted tick's members are there (not
 // optional), several ticks give the union, a tick it doesn't name leaves its members optional; a position whose tick
 // is chosen at runtime guarantees what every tick it may be gives, a union of tuples what every tuple does, and a
 // variable-length part of the arguments (a spread array, maybe empty) nothing; an unknown tick or a member's name is
@@ -16,15 +16,17 @@ import {
 	defineFacet,
 	method,
 	type P4Principal,
+	plugin,
 	type Reference,
-	remote,
 	Server,
 	str,
 	withTicks,
 } from "@earendil-works/p4/v1";
 
+const testNames = plugin("test");
+
 /** Notes on the server: Read gives the list, Write the two methods, Moderate gives Write, Export nothing but itself. */
-const Notes = remote("test.notes", {
+const Notes = testNames.remote("notes", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
@@ -39,7 +41,7 @@ const Notes = remote("test.notes", {
 });
 
 /** A chain of 55 ticks, each giving the one below, the last the member `effect` (Astra r6: a deep closure). */
-const Chain = remote("test.chain", {
+const Chain = testNames.remote("chain", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),

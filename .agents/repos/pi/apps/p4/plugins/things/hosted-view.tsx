@@ -1,5 +1,5 @@
 // `HostedView` (the token is `/v1/web`'s, `contract.web.ts`): a registered view of a target shown as a hosted part
-// (target §21): a Super Admin tab's face, an app's pane, a session's pane. Its host resolved the view id (by the view
+// (target §21): an app's pane, a session's pane. Its host resolved the view id (by the view
 // order where it resolves, `useViewOrder` with `where: "tab"`); here it is checked once more against what this reader
 // is offered, so a view not installed, not offered here or never nesting shows "Not available", naming nothing. A
 // hosted view never applies an app: apps draw the page's main area only. The view gets its route over the piece
@@ -9,11 +9,14 @@
 
 import type { OnPiece, Target } from "@earendil-works/p4/v1/web";
 // Through `/v1/web`, not by path: the page's one context, which the top bar's slot reads.
-import { InHostedView } from "@earendil-works/p4/v1/web";
-import type { HostedViewProps } from "./contract.web.ts";
-import { useHostedRoute } from "./hosted-route.ts";
+import {
+	type HostedViewProps,
+	InHostedView,
+	type Shown,
+	useHostedRoute,
+	useViewOrder,
+} from "@earendil-works/p4/v1/web";
 import { NotAvailable, NoView } from "./not-available.tsx";
-import { type Shown, useViewOrder } from "./use-view-order.ts";
 
 /** A registered view of `target`, hosted with its piece (see the file's head), marked as hosted. */
 export function HostedViewPart(props: HostedViewProps) {
@@ -52,7 +55,7 @@ export function HostedShown({
 	readonly onPiece: OnPiece;
 }) {
 	const route = useHostedRoute(shown.entry.route, piece, onPiece);
-	switch (shown.of) {
+	switch (shown.kind) {
 		case "workspace":
 			return <shown.entry.View workspace={target.workspace} route={route} />;
 		case "thing":

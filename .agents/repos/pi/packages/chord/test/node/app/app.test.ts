@@ -173,11 +173,11 @@ describe("starting and closing", () => {
 	it("rejects when a plugin of the app's root fails, with everything closed", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "broken", "@test/broken", { "server.ts": "export default {" });
+		await writePlugin(root, "broken", { "server.ts": "export default {" });
 		const dataDir = join(base, "data");
 		const error = await rejection(testApp({ root, dataDir }));
 		expect(error).toMatchObject({ name: "PluginError" });
-		expect(String(error)).toContain('"@test/broken"');
+		expect(String(error)).toContain('"broken"');
 		// Closed: the data directory's lock is free again (a second start fails only on the same plugin).
 		expect(await rejection(testApp({ root, dataDir }))).toMatchObject({ name: "PluginError" });
 	});
@@ -224,8 +224,8 @@ describe("workers", () => {
 		].join("\n");
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
-		await writePlugin(root, "team", "@test/team", { "teamworker.ts": team });
+		await writePlugin(root, "notes", NOTES_PLUGIN);
+		await writePlugin(root, "team", { "teamworker.ts": team });
 		const { app, dataDir } = await testApp({
 			root,
 			withWorkers: true,
@@ -262,8 +262,7 @@ describe("workers", () => {
 		const { app, root } = await testApp({ plugins: { echo: { "server.ts": ECHO_SERVER } } });
 		const echo = await app.host.get(Echo, {}, context);
 		await writeFile(join(root, "echo", "server.ts"), ECHO_SERVER.replace('"echo"', '"changed"'));
-		while (!app.plugins.state.value.dirty.includes("@test/echo"))
-			await new Promise((resolve) => setTimeout(resolve, 10));
+		while (!app.plugins.state.value.dirty.includes("echo")) await new Promise((resolve) => setTimeout(resolve, 10));
 		const result = await app.applyChanges(context);
 		expect(result.stopped).toBeUndefined();
 		expect(result.steps.map(({ name }) => name)).toEqual(["server"]);
@@ -793,6 +792,24 @@ describe('restart needed (decision "A base change answers restart needed")', () 
 		}
 	});
 
+	it("answers a file only a lazy chunk of the page's base read: restart needed", async () => {
+		const dir = realpathSync(await tempDir());
+		await writeFile(join(dir, "main.ts"), 'globalThis.load = () => import("./lazy.ts");\n');
+		await writeFile(join(dir, "lazy.ts"), "export const v = 1;\n");
+		const { app } = await testApp({
+			kinds: { server: { platform: "node" }, web: { platform: "browser" } },
+			web: { entry: join(dir, "main.ts"), page: () => "<p/>", public: true },
+		});
+		try {
+			await app.baseWatched;
+			await writeFile(join(dir, "lazy.ts"), "export const v = 2;\n");
+			await waitFor(() => expect(app.plugins.state.value.base).toEqual([join(dir, "lazy.ts")]));
+			expect((await app.applyChanges(context)).restartNeeded).toEqual([join(dir, "lazy.ts")]);
+		} finally {
+			await app.close(context);
+		}
+	});
+
 	it("answers a base file saved with no event-loop turn before the apply (Astra, round 2, must 1)", async () => {
 		const dir = realpathSync(await tempDir());
 		const file = join(dir, "server.ts");
@@ -939,13 +956,11 @@ describe("installs", () => {
 		await writeFile(join(tools, "npm.mjs"), "process.exit(0);");
 		const repository = await gitRepository(
 			"echo",
-			{ "package.json": JSON.stringify({ name: "@bob/echo" }), "server.ts": ECHO_SERVER },
+			{ "package.json": JSON.stringify({ name: "echo" }), "server.ts": ECHO_SERVER },
 			"v1",
 		);
 		const { app, dataDir } = await testApp({ install: { npmCommand: [process.execPath, join(tools, "npm.mjs")] } });
-		expect(await app.plugins.install({ kind: "git", git: repository.url, ref: "v1" }, context)).toEqual([
-			"@bob/echo",
-		]);
+		expect(await app.plugins.install({ kind: "git", git: repository.url, ref: "v1" }, context)).toEqual(["echo"]);
 		expect(await readdir(join(dataDir, "plugins"))).toEqual(["echo"]);
 		expect(app.plugins.state.value.set).toBe(true);
 		await app.applyChanges(context);
@@ -958,7 +973,7 @@ describe("export and import per address", () => {
 	it('exports a running worker\'s data without stopping it: the worker packs its own store (decision "App kit naming and export")', async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
 		const { app } = await testApp({ root, withWorkers: true });
 		const notes = await app.host.get(Notes, { id: "p1" }, context);
 		await notes.write("before", context);
@@ -985,7 +1000,7 @@ describe("export and import per address", () => {
 	it("refuses the worker's data object to any principal but the server's", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
 		const { app } = await testApp({ root, withWorkers: true });
 		const notes = await app.host.get(Notes, { id: "p1" }, context);
 		const refused = await rejection(
@@ -1001,7 +1016,7 @@ describe("export and import per address", () => {
 	it("exports without a worker under its lock: a hold arriving meanwhile starts the worker after it (review M1)", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
 		const { app, dataDir } = await testApp({ root, withWorkers: true });
 		const notes = await app.host.get(Notes, { id: "p1" }, context);
 		await notes.write("one", context);
@@ -1040,7 +1055,7 @@ describe("export and import per address", () => {
 	it("leaves a failed address failed after an export (recheck N5)", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
 		let failing = false;
 		const { app } = await testApp({
 			root,
@@ -1077,7 +1092,7 @@ describe("export and import per address", () => {
 	it("round-trips a worker's documents, tables and files; refuses an existing address", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
 		const { app, dataDir } = await testApp({ root, withWorkers: true });
 		const notes = await app.host.get(Notes, { id: "p1" }, context);
 		await notes.write("buy milk", context);
@@ -1113,8 +1128,8 @@ describe("export and import per address", () => {
 	it("carries the server's records and rows of the address: copied, refused, replaced and deleted with it", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
-		await writePlugin(root, "meta", "@test/meta", META_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
+		await writePlugin(root, "meta", META_PLUGIN);
 		const { app, dataDir } = await testApp({ root, withWorkers: true });
 		const meta = await app.host.get(MetaStore, {}, context);
 		const notes = await app.host.get(Notes, { id: "p1" }, context);
@@ -1154,8 +1169,8 @@ describe("export and import per address", () => {
 	it("orders an import and a delete around the server's one commit: undone before it, kept after an unknown outcome", async () => {
 		const base = await tempDir();
 		const root = join(base, "plugins");
-		await writePlugin(root, "notes", "@test/notes", NOTES_PLUGIN);
-		await writePlugin(root, "meta", "@test/meta", META_PLUGIN);
+		await writePlugin(root, "notes", NOTES_PLUGIN);
+		await writePlugin(root, "meta", META_PLUGIN);
 		const { app, dataDir } = await testApp({ root, withWorkers: true });
 		const projects = join(dataDir, "workers", "project");
 		const textOf = async (id: string) => {

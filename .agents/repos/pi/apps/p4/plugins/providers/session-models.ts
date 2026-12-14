@@ -1,12 +1,16 @@
-// Which model providers reach agents, on the server (target §14): `SessionModels { session }`, the ones session
-// `session`'s agent may Use, and `NewSessionModels { workspace }`, the ones a new session's agents in `workspace` would
-// get (the Agents party's Use there). Each is one computation for every holder (`SessionModelSet`,
-// `NewSessionModelSet`, p3's `SessionHolding`): it follows the agents' answers (`givesTo`, as the server: answers carry
-// the closure of their ticks, so a Use another tick gives counts), holds each listed model provider's
-// `ModelProviderModels` as the server while it is listed, and publishes the list nearest last, complete only once
-// every listed provider's rows are in; while not, only providers listed before stay listed, so a provider is never
-// listed before its models, and what takes away applies at once. `SessionModels` gives the session's own worker and the
-// server one model's definition and the merged rows filtered by a search.
+// Which model providers reach agents, on the server (target §14): `SessionModels { workspace, agents }`, the ones some
+// agents in `workspace` may Use, the caller naming which: `own`, the session `workspace`'s own agents (`agent:S`), or
+// `new`, a new session's agents there (`NEW_AGENTS`). The caller knows which (a session's composer and worker its own,
+// a start screen or a make form a new one's), so the server reads no workspace's kind and each object holds exactly one
+// view of the agents' answers. Each is one computation for every holder (`SessionModelSet`, p3's `SessionHolding`): it
+// follows the agents' answers (`givesTo`, as the server: answers carry the closure of their ticks, so a Use another tick
+// gives counts), holds each listed model provider's `ModelProviderModels` as the server while it is listed, and
+// publishes the list nearest last, complete only once every listed provider's rows are in; while not, only providers
+// listed before stay listed, so a provider is never listed before its models, and what takes away applies at once.
+// Each row is named by its thing's name as the answers carry it ("Personal Radius"; its provider's name for a thing
+// with none), so two logins of one provider are told apart; `SessionModels.names` gives the page those names.
+// `SessionModels` gives the server and a session's own worker (of its `own` list) one model's definition and the merged
+// rows filtered by a search.
 
 import {
 	type Admission,
@@ -17,81 +21,94 @@ import {
 	deny,
 	type FacetHost,
 	type Host,
+	idOf,
+	type KindName,
 	type P4Principal,
 	PluginError,
 	type Self,
+	sessionOf,
+	type ThingId,
 	type Watchable,
+	type WorkspaceId,
 	type Writable,
 } from "@earendil-works/p4/v1";
-import { AGENTS, callerKey, givesTo, ServerRuntime, SessionAgent } from "@earendil-works/p4/v1/server";
-import { ModelDefinitions, NewSessionModelSet, SessionModelSet } from "./contract.server.ts";
 import {
+	callerKey,
+	callerOfPrincipal,
+	givesTo,
+	NEW_AGENTS,
+	ServerRuntime,
+	SessionAccess,
+} from "@earendil-works/p4/v1/server";
+import { ModelDefinitions } from "./contract.server.ts";
+import {
+	type ModelId,
 	type ModelInfo,
-	ModelProviderModels,
 	ModelProviderV1,
-	NewSessionModels,
-	NOT_OFFERED,
+	type ProviderId,
 	type ProviderRows,
 	SessionModels,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
+import { type ProviderSet, SessionModelSet } from "./own.server.ts";
+import { ModelProviderModels, NOT_OFFERED } from "./own.ts";
 import { filtered } from "./search.ts";
 
 /** The answers of a caller in a workspace (`givesTo`), by thing: what this file reads of each. */
 type Answers = Readonly<
 	Record<
 		string,
-		{ readonly kind: string; readonly implements: string; readonly ticks: readonly string[]; readonly depth: number }
+		{
+			readonly kind: KindName;
+			readonly implements: KindName;
+			readonly ticks: readonly string[];
+			readonly depth: number;
+			readonly name: string;
+		}
 	>
 >;
 
-/** What a provider set publishes: whether it is complete, the providers nearest last, their rows and kinds. */
-type Published = {
-	readonly complete: boolean;
-	readonly providers: string[];
-	readonly rows: ProviderRows[];
-	readonly kinds: Record<string, string>;
-};
-
 /** Nothing yet: not complete before the agents' answers are known. */
-const EMPTY: Published = { complete: false, providers: [], rows: [], kinds: {} };
+const EMPTY: ProviderSet = { complete: false, providers: [], rows: [], kinds: {} };
 
-/** Serves the provider sets, `SessionModels` and `NewSessionModels` on `host`. */
+/** Serves the provider sets and `SessionModels` on `host`. */
 export function serveSessionModels(host: FacetHost<P4Principal>): void {
-	host.serve(SessionModelSet, ({ session }, self) =>
-		providerSet(self, givesTo(self, session, { kind: "agent", session })),
+	host.serve(SessionModelSet, ({ workspace, agents }, self) =>
+		providerSet(
+			self,
+			agents === "own"
+				? givesTo(self, workspace, { kind: "agent", session: sessionOf(workspace) })
+				: givesTo(self, workspace, NEW_AGENTS),
+		),
 	);
-	host.serve(NewSessionModelSet, ({ workspace }, self) => providerSet(self, givesTo(self, workspace, AGENTS)));
 	host.serve(
 		SessionModels,
-		({ session }, _principal, _admitted, self) => {
-			const set = self.get(SessionModelSet, { session });
+		({ workspace, agents }, _principal, _admitted, self) => {
+			const chosen = self.get(SessionModelSet, { workspace, agents }).set;
 			const definitions = self.registry(ModelDefinitions);
 			return {
-				complete: set.complete,
-				providers: set.providers,
+				complete: self.derive([chosen], ([set]) => set.complete),
+				providers: self.derive([chosen], ([set]) => set.providers),
+				names: self.derive([chosen], ([set]) =>
+					Object.fromEntries(set.rows.map((row) => [row.provider, row.name])),
+				),
 				definition: async ({ provider, model }, ctx) => {
+					const set = chosen.value;
 					// The listed provider's rows now: a model it no longer lists is refused, never defined.
-					const rows = set.rows.value.find(({ id }) => id === provider);
-					if (rows === undefined || !rows.models.some(({ id }) => id === model)) throw notOffered(provider, model);
+					const rows = set.rows.find((row) => row.provider === provider);
+					if (rows === undefined || !rows.models.some((info) => info.model === model))
+						throw notOffered(provider, model);
 					// Defined by the thing's kind (its kind's entry: a built-in kind's reads its account).
-					const source = definitions.value.get(set.kinds.value[provider] ?? "")?.value;
+					const kind = set.kinds[provider];
+					const source = kind === undefined ? undefined : definitions.value.get(kind)?.value;
 					const found = await source?.definition(provider, model, ctx);
 					if (found === undefined) throw notOffered(provider, model);
 					return found;
 				},
-				list: async ({ query }) => filtered(set.rows.value, query),
+				list: async ({ query }) => filtered(chosen.value.rows, query),
 			};
 		},
-		{ admit: admitSession },
-	);
-	host.serve(
-		NewSessionModels,
-		({ workspace }, _principal, _admitted, self) => {
-			const set = self.get(NewSessionModelSet, { workspace });
-			return { complete: set.complete, providers: set.providers };
-		},
-		{ admit: admitPresent },
+		{ admit: admitAgents },
 	);
 }
 
@@ -99,7 +116,7 @@ export function serveSessionModels(host: FacetHost<P4Principal>): void {
  * The refusal of a model a provider does not offer (or a provider not listed): a code of its own, so the worker tells
  * it from a failure to answer (a link down, a reload), which it tries again.
  */
-function notOffered(provider: string, model: string) {
+function notOffered(provider: ProviderId, model: ModelId) {
 	return new PluginError(NOT_OFFERED, `providers: ${provider} offers no model ${model} here`, {
 		message: messages.message("notOffered"),
 	});
@@ -111,18 +128,14 @@ function notOffered(provider: string, model: string) {
  */
 function providerSet(self: Self<P4Principal>, answers: Watchable<Answers>) {
 	const runtime = self.registry(ServerRuntime);
-	const published = self.writable<Published>(EMPTY);
+	const published = self.writable<ProviderSet>(EMPTY);
 	const holding = self.open(
 		async (context) => new ProviderHolding(runtime.value.host, published, context),
 		(open) => open.release(),
 	);
 	self.on(answers, ({ value }) => holding.value.sync(value));
-	return {
-		complete: self.derive([published], ([now]) => now.complete),
-		providers: self.derive([published], ([now]) => now.providers),
-		rows: self.derive([published], ([now]) => now.rows),
-		kinds: self.derive([published], ([now]) => now.kinds),
-	};
+	// A writable is no member: the member follows it.
+	return { set: self.derive([published], ([now]) => now) };
 }
 
 /** One listed provider's object, as held: its reference, and its name and rows once they arrived. */
@@ -140,16 +153,18 @@ type Held = {
  */
 class ProviderHolding {
 	readonly #host: Host<P4Principal>;
-	readonly #out: Writable<Published>;
+	readonly #out: Writable<ProviderSet>;
 	readonly #context: Context;
 	/** The providers the agents may Use, nearest last, and each one's kind. */
-	#providers: readonly string[] = [];
-	#kinds: Record<string, string> = {};
+	#providers: readonly ProviderId[] = [];
+	#kinds: Record<string, KindName> = {};
+	/** Each provider's thing's name, as the answers carry it (`""`: none). */
+	#names: Record<string, string> = {};
 	#synced = false;
-	readonly #held = new Map<string, Held>();
+	readonly #held = new Map<ProviderId, Held>();
 	#ended = false;
 
-	constructor(host: Host<P4Principal>, out: Writable<Published>, context: Context) {
+	constructor(host: Host<P4Principal>, out: Writable<ProviderSet>, context: Context) {
 		this.#host = host;
 		this.#out = out;
 		this.#context = context;
@@ -160,10 +175,15 @@ class ProviderHolding {
 		if (this.#ended) return;
 		this.#synced = true;
 		this.#providers = Object.entries(answers)
-			.filter(([, answer]) => answer.implements === ModelProviderV1.name && answer.ticks.includes("use"))
+			.filter(([, answer]) => answer.ticks.includes("use"))
 			.sort(([a, one], [b, other]) => other.depth - one.depth || (a < b ? -1 : a > b ? 1 : 0))
-			.map(([thing]) => thing);
-		this.#kinds = Object.fromEntries(this.#providers.map((thing) => [thing, answers[thing]!.kind]));
+			.flatMap(([thing, { kind, implements: face }]) => {
+				// The answers are keyed by thing id: `Object.entries` gives the key as text.
+				const provider = idOf(ModelProviderV1, { thing: thing as ThingId, kind, implements: face });
+				return provider === undefined ? [] : [provider];
+			});
+		this.#kinds = Object.fromEntries(this.#providers.map((provider) => [provider, answers[provider]!.kind]));
+		this.#names = Object.fromEntries(this.#providers.map((provider) => [provider, answers[provider]!.name]));
 		const wanted = new Set(this.#providers);
 		for (const [thing, held] of this.#held) {
 			if (wanted.has(thing)) continue;
@@ -181,9 +201,9 @@ class ProviderHolding {
 		this.#held.clear();
 	}
 
-	/** Holds `thing`'s `ModelProviderModels` and follows its name and rows. */
-	#hold(thing: string): Held {
-		const ref = this.#host.hold(ModelProviderModels, { provider: thing }, this.#context);
+	/** Holds `provider`'s `ModelProviderModels` and follows its name and rows. */
+	#hold(provider: ProviderId): Held {
+		const ref = this.#host.hold(ModelProviderModels, { provider }, this.#context);
 		const held: Held = { ref, name: undefined, models: undefined, rows: undefined };
 		this.#follow(ref.providerName, (name) => {
 			held.name = name;
@@ -222,7 +242,7 @@ class ProviderHolding {
 		const pending = !this.#synced || this.#providers.some((thing) => !this.#ready(thing));
 		// While pending, only the providers listed before that are still given and have their rows.
 		const listed = pending ? new Set(before.providers) : undefined;
-		const providers: string[] = [];
+		const providers: ProviderId[] = [];
 		const rows: ProviderRows[] = [];
 		for (const thing of this.#providers) {
 			if ((listed !== undefined && !listed.has(thing)) || !this.#ready(thing)) continue;
@@ -234,18 +254,30 @@ class ProviderHolding {
 	}
 
 	/** Whether `thing`'s name and rows arrived. */
-	#ready(thing: string): boolean {
+	#ready(thing: ProviderId): boolean {
 		const held = this.#held.get(thing);
 		return held?.name !== undefined && held.models !== undefined;
 	}
 
-	/** `thing`'s rows (it is ready): the ones made before while its name and models are the same objects. */
-	#rowsOf(thing: string): ProviderRows {
+	/**
+	 * `thing`'s rows (it is ready), named by its thing's name (its provider's for a thing with none): the ones made
+	 * before while the names and models are the same.
+	 */
+	#rowsOf(thing: ProviderId): ProviderRows {
 		// Only called for a ready thing.
 		const held = this.#held.get(thing)!;
+		const providerName = held.name!;
+		const own = this.#names[thing] ?? "";
+		const name = own === "" ? providerName : own;
 		const before = held.rows;
-		if (before !== undefined && before.providerName === held.name && before.models === held.models) return before;
-		held.rows = { id: thing, providerName: held.name!, models: held.models as ModelInfo[] };
+		if (
+			before !== undefined &&
+			before.name === name &&
+			before.providerName === providerName &&
+			before.models === held.models
+		)
+			return before;
+		held.rows = { provider: thing, name, providerName, models: held.models as ModelInfo[] };
 		return held.rows;
 	}
 }
@@ -261,37 +293,24 @@ type Granted = { granted: "worker"[] };
 const WORKER: Admission<Granted> = allow({ granted: ["worker"] });
 const READER: Admission<Granted> = allow({ granted: [] });
 const NOT_LET_IN = deny("providers: not let in on this session's agent", messages.message("notInSession"));
+const NOT_PRESENT = deny("providers: not present in this workspace", messages.message("notPresent"));
 
 /**
- * Admits the server and the session's own worker with the worker's tick, and anyone the session's agent thing lets in
- * (`SessionAgent`, live) without it.
+ * Admits by which agents the caller asks for: the server with the worker's tick; for `own`, the session's own worker with
+ * it and anyone the session's agent thing lets in (`SessionAccess`) without it; for `new`, anyone present in the
+ * workspace (their answer on its own row) without it. Live.
  */
-function admitSession(
-	{ session }: { readonly session: string },
+function admitAgents(
+	{ workspace, agents }: { readonly workspace: WorkspaceId; readonly agents: "own" | "new" },
 	principal: P4Principal,
 	self: AdmitSelf,
 ): Watchable<Admission<Granted>> {
-	if (principal.kind === "server" || (principal.kind === "worker" && principal.session === session)) {
-		return constant(WORKER);
+	if (principal.kind === "server") return constant(WORKER);
+	if (agents === "new") {
+		const given = givesTo(self, workspace, callerOfPrincipal(principal));
+		return self.derive([given], ([now]) => (Object.hasOwn(now, workspace) ? READER : NOT_PRESENT));
 	}
-	const agent = self.get(SessionAgent, { session, caller: callerKey(principal) }).answer;
+	if (principal.kind === "worker" && principal.session === workspace) return constant(WORKER);
+	const agent = self.get(SessionAccess, { session: sessionOf(workspace), callerKey: callerKey(principal) }).answer;
 	return self.derive([agent], ([answer]) => (answer === null ? NOT_LET_IN : READER));
-}
-
-const PRESENT: Admission<Record<never, never>> = allow({});
-const NOT_PRESENT = deny("providers: not present in this workspace", messages.message("notPresent"));
-
-/** Admits the server and anyone present in the workspace (their answer on the workspace's own row, live). */
-function admitPresent(
-	{ workspace }: { readonly workspace: string },
-	principal: P4Principal,
-	self: AdmitSelf,
-): Watchable<Admission<object>> {
-	if (principal.kind === "server") return constant(PRESENT);
-	const caller =
-		principal.kind === "person"
-			? { kind: "person" as const, person: principal.id }
-			: { kind: "agent" as const, session: principal.session };
-	const answers = givesTo(self, workspace, caller);
-	return self.derive([answers], ([now]) => (now[workspace] === undefined ? NOT_PRESENT : PRESENT));
 }

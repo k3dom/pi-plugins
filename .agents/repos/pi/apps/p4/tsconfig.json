@@ -10,13 +10,16 @@
 	},
 	"include": [
 		"src/**/*.ts",
-		"src/api/v1/css.d.ts",
+		"src/api/v1/web/css.d.ts",
 		"src/**/*.tsx",
 		"plugins/**/*.ts",
 		"plugins/**/*.tsx",
 		"test/**/*.ts",
 		"test/**/*.tsx",
 		"bench/**/*.ts",
-		"scripts/**/*.ts"
+		"bench/**/*.tsx",
+		"scripts/**/*.ts",
+		"docs/recipes/**/*.ts",
+		"docs/recipes/**/*.tsx"
 	]
 }

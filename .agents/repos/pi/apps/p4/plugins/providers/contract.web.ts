@@ -1,63 +1,136 @@
-// The providers plugin's page contract (target §14, §18; `/v1/web` re-exports it): the model picker's token (its
-// component is the web facet's, `model-picker.tsx`, so a live apply changes it on every open page) and the hooks that
-// feed it. `useSessionModels(session)` and `useNewSessionModels(workspace)` hold the session's or workspace's
-// provider list and each listed provider's `ModelProviderModels` through the page's held objects (one hold per
-// provider for the page, shared across sessions and components), and answer the rows in the list's order,
-// `undefined` while loading or denied.
+// The providers plugin's page contract (`@earendil-works/p4/v1/web/providers`, target §14, §18): the model picker's
+// token (its component is the web facet's, `model-picker.tsx`, so a live apply changes it on every open page), the
+// hooks that feed the picker, and whether a model can answer (`modelOffer`) with what a host says above its field
+// when none can (`useModelNotice`). `useSessionModels(workspace, agents)` holds the provider list of some agents
+// in a workspace (a session's own, or a new session's there) and each listed provider's `ModelProviderModels` through
+// the page's held objects (one hold per provider for the page, shared across sessions and components), and answers the
+// rows in the list's order, each named as the list names it (`SessionModels.names`: its thing's name), `undefined`
+// while loading or denied.
 
-import type { Context, ModelChoice, Reference, Watchable } from "@earendil-works/p4/v1";
-import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/p4/v1";
-import { defineComponent, useHeld, useHeldAll, useWatch } from "@earendil-works/p4/v1/web";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { type ModelInfo, ModelProviderModels, NewSessionModels, type ProviderRows, SessionModels } from "./contract.ts";
+import type { Context, Reference, Watchable } from "@earendil-works/p4/v1";
+import { BACKGROUND_CONTEXT, type WorkspaceId, withCancel } from "@earendil-works/p4/v1";
+import type { ModelChoice } from "@earendil-works/p4/v1/harness";
+import { plugin, useHeld, useHeldAll, useMessages, useWatch } from "@earendil-works/p4/v1/web";
+import { type Ref as ReactRef, useEffect, useMemo, useRef, useState } from "react";
+import { type ModelInfo, type ProviderId, type ProviderRows, SessionModels } from "./contract.ts";
+import { messages } from "./messages.ts";
+import { modelOffer } from "./model-offer.ts";
+import { ModelProviderModels } from "./own.ts";
 
-/** What the picker takes: the model providers' rows (`undefined` while loading), the choice, and how to change it. */
+/** The plugin's names on the page: its component tokens. */
+const providersWeb = plugin("pi.providers");
+
+/**
+ * The model picker's look: `"field"`, Elanor's field triggers in a group, for a form; `"ghost"`, compact ghost triggers
+ * as the toolbar's own parts (no group: the toolbar, a flex row such as the composer's footer, lays them out);
+ * `"rows"`, settings rows ("Model" and "Thinking", each a row of a `RowList` whose press opens its list).
+ */
+export type ModelPickerVariant = "field" | "ghost" | "rows";
+
+/**
+ * What the picker takes: the model providers' rows (`undefined` while loading), the choice, how to change it, where the
+ * focus goes once a list closes, and its triggers' look.
+ */
 export type ModelPickerProps = {
 	readonly models: readonly ProviderRows[] | undefined;
 	readonly value: ModelChoice | null;
-	/** Without it the picker is a plain chip of text. */
+	/** Without it the choice is plain text. */
 	readonly onChange?: (choice: ModelChoice) => void;
+	/** With it the model's list offers "No model" first (the choice `null`, checked while chosen), its pick here. */
+	readonly onNone?: () => void;
+	/**
+	 * Where the focus goes when a list closes (a pick, Escape, its trigger) instead of the trigger, the new value
+	 * announced from the trigger (a composer's text; give it only off a touch screen, where focusing a text raises the
+	 * keyboard).
+	 */
+	readonly returnFocus?: () => void;
+	/**
+	 * `"field"` (the default) in a form, `"ghost"` in a toolbar (the composer's footer), `"rows"` in a settings list
+	 * (the picker is its rows: the caller places it in a `RowList`). With no model offered and nothing chosen, a
+	 * picker that can change the choice still opens, its list saying there are none, and a read-only ghost picker draws
+	 * nothing; a ghost picker shows a choice no longer offered plainly: its host says why above its field
+	 * (`useModelNotice`).
+	 */
+	readonly variant?: ModelPickerVariant;
+	/**
+	 * Where a list with no models offers "Add a model provider" (the add sheet there, narrowed to model providers);
+	 * without it that list only says there are none.
+	 */
+	readonly addProvidersAt?: WorkspaceId;
+	/** Receives the picker's handle while it can change the choice (to open its list from elsewhere). */
+	readonly ref?: ReactRef<ModelPickerHandle> | undefined;
 };
 
-/** The model picker (`model-picker.tsx`): a chip that opens a searchable list of the models, grouped by provider. */
-export const ModelPicker = defineComponent<ModelPickerProps>("providers.model-picker");
+/** What a placing view can do with a picker that can change the choice. */
+export type ModelPickerHandle = {
+	/** Opens the model's list, as a press of its trigger does (its popover). */
+	readonly open: () => void;
+};
 
-/** The models session `session`'s agent may use, as the picker takes them; `undefined` while loading or denied. */
-export function useSessionModels(session: string | undefined): readonly ProviderRows[] | undefined {
-	return useRows(useHeld(SessionModels, session === undefined ? undefined : { session }));
+/**
+ * The model picker (`model-picker.tsx`): the model and its thinking level, each a trigger naming itself and opening a
+ * list, the models searched and grouped by model provider. In a form, a group named "Model", which a caller captions
+ * and never makes a field's one control; in a toolbar (`"ghost"`), the toolbar's own parts (see `variant`).
+ */
+export const ModelPicker = providersWeb.component<ModelPickerProps>("model-picker");
+
+/**
+ * What a host says above its field when `choice` can't answer among `models` (Max's Composer spec: a notice about a
+ * state, no ×, gone with the state): no model offered here, or the choice no longer offered, and that messages get no
+ * answer until that changes; `undefined` while either loads, or while the choice is offered or one can be chosen.
+ */
+export function useModelNotice(
+	models: readonly ProviderRows[] | undefined,
+	choice: ModelChoice | null | undefined,
+): string | undefined {
+	const { t } = useMessages(messages);
+	if (models === undefined || choice === undefined) return undefined;
+	if (choice === null) return modelOffer(models, null) === "none" ? t("noModelsNotice", t("noProviders")) : undefined;
+	return modelOffer(models, choice) === "gone" ? t("modelGone", choice.model) : undefined;
 }
 
-/** The models a new session's agents in `workspace` would get; `undefined` while loading or denied. */
-export function useNewSessionModels(workspace: string | undefined): readonly ProviderRows[] | undefined {
-	return useRows(useHeld(NewSessionModels, workspace === undefined ? undefined : { workspace }));
+/**
+ * The models some agents in `workspace` may use, as the picker takes them: `own`, the session `workspace`'s own agents;
+ * `new`, a new session's agents there. `undefined` while loading or denied.
+ */
+export function useSessionModels(
+	workspace: WorkspaceId | undefined,
+	agents: "own" | "new",
+): readonly ProviderRows[] | undefined {
+	const params = useMemo(() => (workspace === undefined ? undefined : { workspace, agents }), [workspace, agents]);
+	return useRows(useHeld(SessionModels, params));
 }
 
 /** No providers. */
-const NONE: readonly string[] = [];
+const NONE: readonly ProviderId[] = [];
 
 /** One provider's name and rows as followed (each `undefined` until its first frame). */
 type Followed = { readonly name: string | undefined; readonly models: readonly ModelInfo[] | undefined };
 
+/** Each provider's hold names its models: the first answer carries them. */
+const MODELS = { follow: ["models"] } as const;
+
 /** The rows of the providers `list` names, once it is complete and each has its rows. */
-function useRows(
-	list: Reference<typeof SessionModels> | Reference<typeof NewSessionModels> | undefined,
-): readonly ProviderRows[] | undefined {
+function useRows(list: Reference<typeof SessionModels> | undefined): readonly ProviderRows[] | undefined {
 	const providers = useWatch(list?.providers) ?? NONE;
+	const names = useWatch(list?.names);
 	const complete = useWatch(list?.complete);
 	const params = useMemo(() => providers.map((provider) => ({ provider })), [providers]);
-	const refs = useHeldAll(ModelProviderModels, params);
+	const refs = useHeldAll(ModelProviderModels, params, MODELS);
 	const followed = useFollowed(refs);
 	return useMemo(() => {
-		if (complete !== true) return undefined;
+		if (complete !== true || names === undefined) return undefined;
 		const rows: ProviderRows[] = [];
-		for (const [at, id] of providers.entries()) {
+		for (const [at, provider] of providers.entries()) {
 			const ref = refs[at];
 			const now = ref === undefined ? undefined : followed.get(ref);
 			if (now?.name === undefined || now.models === undefined) return undefined;
-			rows.push({ id, providerName: now.name, models: now.models as ModelInfo[] });
+			// Named as the server names its row: the thing's name, else its provider's.
+			const name = names[provider] ?? now.name;
+			rows.push({ provider, name, providerName: now.name, models: now.models as ModelInfo[] });
 		}
 		return rows;
-	}, [complete, providers, refs, followed]);
+	}, [complete, names, providers, refs, followed]);
 }
 
 /** A provider's `ModelProviderModels` as the page holds it. */

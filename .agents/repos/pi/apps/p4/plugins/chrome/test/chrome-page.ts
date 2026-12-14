@@ -1,28 +1,24 @@
-// The chrome's page tests' world (`plugins/chrome/test/*.test.ts`): the test app's tree and people (the things
-// plugin's `test-app-page.ts`: A, the anchored app's root, its children C and O, N below A, the nested app's root, with
+// The chrome's page tests' world (`plugins/chrome/test/*.test.ts`): the test app's tree and people (the things plugin's
+// `test-app-page.ts`: A, opening with the test app, its children C and O, N below A, opening with the nested app, with
 // a child M; Anna in A, Kim only in C, Lea only in O) on a page whose root is the chrome. The World serves its lists:
 // `Locate` (where each workspace sits for the reader, its path from Pi) and a person's roots (Anna's A, Kim's C, Lea's
-// O). Also a page signed in as the
-// machine's owner with the plugins a test names (`ownerPage`), and the frame helpers the chrome's tests share
-// (`holdFrames`, `PAINTED`, `press`).
+// O). Also a page signed in as the machine's owner with the plugins a test names (`ownerPage`), and the frame helpers
+// the chrome's tests share (`holdFrames`, `press`).
 
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/p4/v1";
-import { type Browser, type OpenedPage, openPage, type Viewport } from "@earendil-works/p4/v1/testing";
-import { ThingsStore } from "../../things/contract.server.ts";
-import type { StoreWrites } from "../../things/test/page-world.ts";
 import {
-	at,
-	historyMoves,
-	paging,
-	pathTo,
-	personOf,
-	recordHistory,
-	type Tree,
-	type Who,
-} from "../../things/test/test-app-page.ts";
-
-export { at, historyMoves, pathTo, personOf, recordHistory, type StoreWrites, type Tree, type Who };
+	type Browser,
+	type OpenedPage,
+	openPage,
+	owner,
+	type StoreWrites,
+	type Viewport,
+} from "@earendil-works/p4/v1/testing";
+import { at, historyMoves, PAINTED, pathTo, recordHistory } from "../../../test/page-tools.ts";
+import { WITHOUT_APPS } from "../../../test/support.ts";
+import { paging, personOf, type Tree, type Who } from "../../../test/test-app-page.ts";
+export { at, historyMoves, PAINTED, pathTo, personOf, recordHistory, type StoreWrites, type Tree, type Who };
 
 /** A page signed in as `who`, its root the chrome; closed however `fn` ends. */
 export function chromePage(
@@ -50,10 +46,9 @@ export async function ownerPage(
 	const page = await openPage(
 		{
 			plugins: [...plugins],
-			as: async (server, ctx) => {
-				const owner = await server.host.root(async (r) => (await r.get(ThingsStore, {})).machineOwner({}, r), ctx);
-				return { kind: "person", id: owner.person, name: owner.name };
-			},
+			// The built-in apps left out: home's global apps are the tests' own, and no install default is offered.
+			leaveOut: WITHOUT_APPS,
+			as: owner,
 			viewport: look.viewport,
 			colorScheme: look.colorScheme,
 		},
@@ -96,15 +91,12 @@ export async function holdFrames(browser: Browser, when = "true"): Promise<void>
 	})()`);
 }
 
-/** Resolves once the page has painted its next frame. */
-export const PAINTED = "new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))";
-
 /** What the chrome says when signing out failed, and when the server refused to end the sign-in. */
 export const SIGN_OUT_FAILED = "Signing out didn't work. Check the connection and try again.";
 export const SIGN_OUT_REFUSED = "This sign-in can't be ended here: another sign-in provider made it.";
 
 /** The chrome's failure line's text, `null` while there is none. */
-export const ERROR_TEXT = `(document.querySelector("[data-chrome-error]")?.textContent ?? null)`;
+export const ERROR_TEXT = `(document.querySelector("[data-error-line]")?.textContent ?? null)`;
 
 /**
  * Stands in for the page's sign-out request (its own `fetch` for that one path): the server answering `status`, or
@@ -139,14 +131,22 @@ export async function statusNames(page: OpenedPage): Promise<readonly (string | 
 }
 
 /**
- * Clicks the first element `selector` matches at its centre with the browser's own input, as a person opening a link
- * elsewhere would: Ctrl and the primary button (`ctrl`), or the middle button (`middle`).
+ * The platform's new-tab modifier as DevTools' input names it: Cmd (Meta, 4) on macOS, where Ctrl and the primary button
+ * is a context menu and no click; Ctrl (2) elsewhere.
  */
-export async function clickElsewhere(page: OpenedPage, selector: string, how: "ctrl" | "middle"): Promise<void> {
+const NEW_TAB_MODIFIER = process.platform === "darwin" ? 4 : 2;
+
+/**
+ * Clicks the first element `selector` matches at its centre with the browser's own input, as a person opening a link
+ * elsewhere would: the platform's new-tab modifier and the primary button (`new-tab`), or the middle button (`middle`).
+ */
+export async function clickElsewhere(page: OpenedPage, selector: string, how: "new-tab" | "middle"): Promise<void> {
 	const box = await page.browser.box(selector);
 	const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 	const button =
-		how === "ctrl" ? { modifiers: 2, button: "left", buttons: 1 } : { modifiers: 0, button: "middle", buttons: 4 };
+		how === "new-tab"
+			? { modifiers: NEW_TAB_MODIFIER, button: "left", buttons: 1 }
+			: { modifiers: 0, button: "middle", buttons: 4 };
 	for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 		await page.browser.call("Input.dispatchMouseEvent", {
 			type,
@@ -159,10 +159,14 @@ export async function clickElsewhere(page: OpenedPage, selector: string, how: "c
 	}
 }
 
-/** How many pages (tabs) the browser has open. */
+/**
+ * How many pages (tabs) the page's browser context has open: the process's Chromium holds other tests' contexts too.
+ */
 export async function openPages(page: OpenedPage): Promise<number> {
 	const { targetInfos } = (await page.browser.call("Target.getTargets")) as {
-		readonly targetInfos: readonly { readonly type: string }[];
+		readonly targetInfos: readonly { readonly type: string; readonly browserContextId: string }[];
 	};
-	return targetInfos.filter(({ type }) => type === "page").length;
+	return targetInfos.filter(
+		({ type, browserContextId }) => type === "page" && browserContextId === page.browser.context,
+	).length;
 }

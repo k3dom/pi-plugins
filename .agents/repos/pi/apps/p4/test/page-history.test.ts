@@ -1,7 +1,7 @@
-// The page's history owner (`src/api/v1/page-history.ts`) on a recorded window (`recorded-window.ts`): an idle owner
-// moves at once; a traversal holds the moves asked after it until it committed, then they are made in the order asked;
-// a replace asked during a traversal lands on the entry it goes to, after the replaces asked before it and ahead of a
-// waiting push, also behind a second traversal waiting; two pushes during a traversal are both made; the person's
+// The page's history owner (`src/api/v1/web/page-history.ts`) on a recorded window (`recorded-window.ts`): an idle
+// owner moves at once; a traversal holds the moves asked after it until it committed, then they are made in the order
+// asked; a replace asked during a traversal lands on the entry it goes to, after the replaces asked before it and ahead
+// of a waiting push, also behind a second traversal waiting; two pushes during a traversal are both made; the person's
 // traversal drops every waiting move, a stack's push told it was not made; a stack's push is told it was made once its
 // operation ended, never earlier; a replace whose state reads nothing writes nothing; a write the browser refuses is
 // reported, its asker told it was not made, nothing thrown; a navigation lets what `onNavigate` registered leave the
@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { historyOf, PageHistory } from "../src/api/v1/page-history.ts";
+import { historyOf, PageHistory } from "../src/api/v1/web/page-history.ts";
 import { RecordedWindow, turn } from "./recorded-window.ts";
 import { collected } from "./until.ts";
 
@@ -157,6 +157,43 @@ describe("the page's history moves", () => {
 				],
 			);
 		}
+	});
+});
+
+describe("no two entries in a row show one address", () => {
+	it("a navigation to where the page is makes no entry: it renews the current one in place", () => {
+		const window = new RecordedWindow([{ url: "/a" }, { url: "/w/s?app=x" }]);
+		const history = new PageHistory(window);
+		history.push("/w/s?app=x", () => ({ key: "new" }));
+		assert.deepEqual([window.urls(), window.calls], [["/a", "/w/s?app=x"], ["replaceState"]]);
+		assert.deepEqual(window.entries[1]!.state, { key: "new" }, "the navigation's state: a new screen");
+		history.push("/w/s?app=y", plain);
+		assert.deepEqual(window.urls(), ["/a", "/w/s?app=x", "/w/s?app=y"], "another query is another address");
+	});
+
+	it("a replace that repeats the entry below is made, then the page goes back to that entry", async () => {
+		const window = new RecordedWindow([{ url: "/w/s" }, { url: "/w/s/-/~side/files" }]);
+		const history = new PageHistory(window);
+		history.replace("/w/s", plain);
+		assert.deepEqual([window.url, window.index], ["/w/s", 1], "replaced at once");
+		await turn();
+		assert.deepEqual(
+			[window.index, window.calls],
+			[0, ["replaceState", "traverseTo e0"]],
+			"then back to the entry below",
+		);
+	});
+
+	it("a replace keeping its address (a stack of sheets' entry over its base) or giving another one moves nothing more", async () => {
+		const window = new RecordedWindow([{ url: "/a" }, { url: "/a" }]);
+		const history = new PageHistory(window);
+		history.replace("/a", plain);
+		history.replace("/b", plain);
+		await turn();
+		assert.deepEqual(
+			[window.urls(), window.index, window.calls],
+			[["/a", "/b"], 1, ["replaceState", "replaceState"]],
+		);
 	});
 });
 

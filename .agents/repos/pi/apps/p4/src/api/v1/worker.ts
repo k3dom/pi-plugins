@@ -1,18 +1,17 @@
-// p4's API v1 for worker facets (`@earendil-works/p4/v1/worker`): the worker's process values (`WorkerRuntime`) and
-// what keeps it alive (`WorkerBusy`), both served by the base, and the parts of Durable and pi-ai worker plugins build
-// on (one instance per worker, the versions p4 ships: a plugin inlines neither). The built-in plugins' worker contracts
-// (target-api.md §2): the things layer's (`thingHarness`, `HeldThing`, `HarnessSession`, `HarnessPart`, ...) and the
-// harness's (`HarnessPlugins`, `HarnessSettings`, `againWhen`, `chord`, ...) and the environments plugin's machine
-// kinds' environments (`MachineEnvs`); later items add theirs. Durable's
-// harness, its store storage and registry, pi-ai's `createModels` and the image fitting are here for the harness
-// plugin, which must share the worker's one Durable; its task tokens (`ToolTask`, ...) for an always-installed
-// extension's hooks; its agent document (`AgentDoc`) for reading a conversation's agent in a commit; code mode
-// (Durable's extension and pi-codemode's worker sandbox) for the harness, which installs it (its scripts' threads start
-// from `WorkerRuntime.codemode`). `defineTool` is the things layer's: Durable's, typed with `direct?` and `scope?`.
+// p4's API v1 for worker facets (`@earendil-works/p4/v1/worker`): the base's names for a session's worker and the
+// packages it pins, one instance per worker (a plugin inlines none of them). The worker's process values
+// (`WorkerRuntime`) and what keeps it alive (`WorkerBusy`), both served by the base; Durable's and pi-ai's roots whole
+// with Durable's store storage, environments, image fitting and code mode (pi-codemode's worker sandbox), for the
+// harness plugin, which must share the worker's one Durable; pi-env's client and the daemons the base finds
+// (`piEnvDaemons`), pi-mcp's tool helpers; Chord's sync layer for uploads from a store's outbox; `chord` and `hold` (a
+// tool's Chord scope). Built-in plugins' worker contracts (the harness's `thingHarness`, `SessionObjects`,
+// `HarnessPlugins`, ...) are `@earendil-works/p4/v1/worker/<plugin>`.
 
 import { type ChordStore, defineRegistry, type Host } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { P4Principal } from "../../app.ts";
+import type { SessionId } from "./shared/ids.ts";
 
 // Chord's sync layer, for the backup plugin's worker facet: uploads from a store's outbox.
 export {
@@ -25,109 +24,68 @@ export {
 	type UploadResult,
 	uploadSession,
 } from "@earendil-works/chord/sync";
-export {
-	// For the subagents' part: a subagent's thinking level, clamped to its model.
-	clampThinkingLevel,
-	// For the harness: the session's models, composed from the providers its model-provider things give.
-	createModels,
-	// pi-ai's faux provider, for plugins' tests: a model provider that answers what the test scripts.
-	fauxAssistantMessage,
-	fauxProvider,
-	fauxText,
-	fauxToolCall,
-	// For the providers plugin's worker facet: a model provider's requests, their request code loaded on the first one.
-	lazyStream,
-	type Message,
-	type Models,
-	type ModelThinkingLevel,
-	type Provider,
-} from "@earendil-works/pi-ai";
-export { CodemodeSandbox, type CodemodeSandboxBase } from "@earendil-works/pi-codemode";
-export {
-	type Agent,
-	type AgentChange,
-	AgentDoc,
-	AssistantEntry,
-	CompactionTask,
-	type Conversation,
-	type ConversationHandle,
-	type ConversationId,
-	type ConversationRecord,
-	type ConversationView,
-	configure,
-	createRegistry,
-	defineDoc,
-	defineExtension,
-	defineTask,
-	type EntryId,
-	type Extension,
-	GenerationTask,
-	Harness,
-	hook,
-	LiveDoc,
-	type LiveState,
-	type PromptSection,
-	type Registry,
-	ROOT_CONVERSATION_ID,
-	type SettledSubmissionRecord,
-	type Submission,
-	type SubmissionId,
-	section,
-	type TaskGraph,
-	type TaskId,
-	type TaskRuntime,
-	type ToolExecutionApi,
-	ToolTask,
-	type Tx,
-	type Wake,
-} from "@earendil-works/pi-durable";
-export { CODEMODE_TOOL_NAME, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+// Both roots name a JSON object type: pi-ai's (the same shape as Durable's).
+export type { JsonObject } from "@earendil-works/pi-ai";
+// Durable's and pi-ai's roots whole, tied to the versions p4 pins.
+export * from "@earendil-works/pi-ai";
+export { CodemodeSandbox, type CodemodeSandboxBase, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
+export * from "@earendil-works/pi-durable";
+// `namespacesOf`: the namespace of each tool an agent's extensions bring, what `api()` lists a tool under (the
+// harness's lookup says which kinds have tools in the calling conversation).
+export { CODEMODE_TOOL_NAME, createCodemodeExtension, namespacesOf } from "@earendil-works/pi-durable/codemode";
 export type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 export { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-export { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+export { createFitImagesExtension, fitImages } from "@earendil-works/pi-durable/images/fit";
 export { StoreStorage } from "@earendil-works/pi-durable/storage/store";
-export { createCodingTools, type ImageProcessor } from "@earendil-works/pi-durable/tools";
-export { type MachineEnvironment, MachineEnvs } from "../../../plugins/environments/contract.worker.ts";
-export { againWhen } from "../../../plugins/harness/again-when.ts";
+export { createCodingTools, type ImageProcessor, imageLimits } from "@earendil-works/pi-durable/tools";
+// pi-env's client, for machine kinds' environments (This device through its daemon, remote machines: an SSH host's
+// connection, a Radius machine's relayed channel as a `Transport`) and programs started there with plain pipes
+// (`openProcess`); the daemons it starts are found by `piEnvDaemons` (exported below).
 export {
-	type Deadline,
-	HarnessPlugins,
-	HarnessSettings,
-	HeldThings,
-	type Holding,
-	type OpenHarness,
-	type RunSettings,
-	SessionHarness,
-	SessionSettings,
-} from "../../../plugins/harness/contract.worker.ts";
-// The providers plugin's request code by kind: a model provider kind's requests on the worker (target §7, §19).
-export { ModelProviderCode, type ModelProviderRequests } from "../../../plugins/providers/contract.worker.ts";
+	Connection,
+	LocalExecutionEnv,
+	openProcess,
+	RemoteExecutionEnv,
+	type RemotePlatform,
+	type SshConnectOptions,
+	sshConnection,
+	type Transport,
+	type TransportEvents,
+} from "@earendil-works/pi-env";
+// pi-mcp's tool helpers, for the MCP servers' tools in code mode (the mcp plugin's part): a tool's name as pi names it,
+// a server's one-line summary, a tool's input schema as a tool declares it, its result's schema, and its result as
+// model content. Its client over a program's pipes, for the stdio servers of `mcp.json` files the worker starts where
+// the agents work, with the errors a failed connect tells apart (all those the server's API has, so the mcp plugin's
+// problems read the same on both sides); and the check of an `mcpServers` entry.
 export {
-	type AgentMade,
-	type AgentMake,
-	defineTool,
-	type HarnessEffects,
-	type HarnessLocation,
-	type HarnessPart,
-	type HarnessSession,
-	type HarnessTool,
-	type HeldThing,
-	type InterfaceHarness,
-	InterfaceHarnessParts,
-	type InterfaceHeld,
-	type KindPart,
-	makeAsAgent,
-	type ThingHarness,
-	ThingHarnessParts,
-	thingHarness,
-} from "../../../plugins/things/contract.worker.ts";
-export { chord, withChordHost } from "./chord-scope.ts";
-export { loadProvider } from "./providers.ts";
+	type CallToolResult,
+	createMcpResultSchema,
+	createMcpToolName,
+	isMcpServerOverride,
+	McpClient,
+	McpConnectionClosedError,
+	McpError,
+	McpHttpError,
+	McpInitializeRejectedError,
+	type McpPipe,
+	McpSessionExpiredError,
+	McpTimeoutError,
+	mcpServerSummary,
+	normalizeMcpInputSchema,
+	PipeTransport,
+	STATELESS_PROTOCOL_VERSION,
+	toMcpModelContent,
+	validateMcpServerConfig,
+} from "@earendil-works/pi-mcp";
+export { type PiEnvDaemons, piEnvDaemons } from "../../daemons.ts";
+export { loadProvider } from "./shared/providers.ts";
+export { admitBySessionAccess } from "./worker/admit-by-session-access.ts";
+export { chord, hold, withChordHost } from "./worker/chord-scope.ts";
 
 /** A session worker's process values, for plugins: what only the base has. */
 export type WorkerRuntime = {
 	/** The session's id. */
-	readonly session: string;
+	readonly session: SessionId;
 	readonly host: Host<P4Principal>;
 	readonly store: ChordStore;
 	/** The worker's private directory (its store lives in it). */
@@ -150,14 +108,34 @@ export type WorkerRuntime = {
 	 * commits), and exits (a clean exit once both closed).
 	 */
 	close(): void;
+	/**
+	 * Ends the worker for good (the session's work ended), whoever sees that first: from the call on it is `ending` (it
+	 * takes no plugin reload or apply, and code that would start work reads the latch and starts none); the steps
+	 * registered with `atEnd` run under the worker's own context, which no plugin reload or object's end cancels (what
+	 * the end owes before the process goes: a store's join), and once each settled (a throw or a rejection reported) the
+	 * worker stops as `close` does. A second call does nothing.
+	 */
+	end(): void;
+	/**
+	 * Registers `step` for the worker's end (see `end`); the returned function takes back exactly this registration (its
+	 * owner closed what the step closes). A step registered once the worker is ending never runs: check `ending` first.
+	 * Register before acquiring what the step closes and take it back only once that close settled, so an end in
+	 * between always waits for it.
+	 */
+	atEnd(step: (context: Context) => Promise<void>): () => void;
+	/**
+	 * Whether the worker is ending (`end` was called): it starts nothing new, and its next session runs on a new one.
+	 *
+	 */
+	readonly ending: boolean;
 };
 
 /** The worker's process values (`WorkerRuntime`), served by the base. */
-export const WorkerRuntime = defineRegistry<never, WorkerRuntime>("p4.worker-runtime", { version: 1 });
+export const WorkerRuntime = defineRegistry<never, WorkerRuntime>("pi.worker-runtime", { version: 1 });
 
 /**
  * Work that keeps the worker alive besides holds, calls and jobs: each plugin contributes a count, fixed or a
  * watchable (the harness: 1 while a run is active). The runner's worker facet stops the worker once every count and
  * its host's activity stayed 0 for its idle time. The composed value is the sum.
  */
-export const WorkerBusy = defineRegistry<number, number>("p4.worker-busy", { version: 1 });
+export const WorkerBusy = defineRegistry<number, number>("pi.worker-busy", { version: 1 });

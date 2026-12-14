@@ -1,13 +1,13 @@
 // The page signed out (`src/web/signed-out.tsx`) in a browser, at the desktop's and the phone's widths, light and dark:
 // Elanor's empty state on the brand's canvas, its title and how to sign in from the page's messages, within the
-// window's width, its UI type in Inter, the base's font file loaded (p4's override of the brand's serif UI token, prose
-// left in the serif). In a browser without the Navigation API (`too-old.tsx`) the page says so in its messages and
+// window's width, its UI type in Niphra Sans, the base's font file loaded (p4's override of the brand's serif UI token,
+// prose left in the serif). In a browser without the Navigation API (`too-old.tsx`) the page says so in its messages and
 // starts nothing. Skipped without `P4_BROWSER_TESTS=1` and `CHROMIUM_BIN`.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from "@earendil-works/p4/v1";
-import { BROWSER_SKIP, DESKTOP, openPage, PHONE } from "@earendil-works/p4/v1/testing";
+import { BROWSER_SKIP, DESKTOP, ids, openPage, PHONE } from "@earendil-works/p4/v1/testing";
 import { messages } from "../src/web/messages.ts";
 
 /** What the page's notice `view` shows: its Elanor parts, its words, its colours and its width. */
@@ -25,16 +25,16 @@ const shown = (view: string) => `(() => {
 		title: title?.textContent,
 		descriptions: [...view.querySelectorAll("p")].map((line) => line.textContent),
 		canvas: getComputedStyle(view).backgroundColor === expected,
-		// The UI in Inter (p4's override of the brand's UI token), prose still in its serif.
-		fonts: [getComputedStyle(title).fontFamily.split(",")[0].replaceAll('"', ""), getComputedStyle(document.documentElement).getPropertyValue("--semantic-font-family-prose").includes("Mallos Serif")],
+		// The UI in Niphra Sans (p4's override of the brand's UI token), prose still in its serif.
+		fonts: [getComputedStyle(title).fontFamily.split(",")[0].replaceAll('"', ""), getComputedStyle(document.documentElement).getPropertyValue("--semantic-font-family-prose").includes("Niphra Serif")],
 		fits: document.documentElement.scrollWidth === innerWidth,
 	};
 })()`;
 
-/** Whether a face of Inter's loaded once the page's fonts settled, and the title's text is drawn in it. */
-const INTER_LOADED = `document.fonts.ready.then(() =>
-	[...document.fonts].some((face) => face.family.replaceAll('"', "") === "Inter Variable" && face.status === "loaded") &&
-	document.fonts.check('16px "Inter Variable"', document.querySelector("h1").textContent))`;
+/** Whether a face of Niphra Sans loaded once the page's fonts settled, and the title's text is drawn in it. */
+const SANS_LOADED = `document.fonts.ready.then(() =>
+	[...document.fonts].some((face) => face.family.replaceAll('"', "") === "Niphra Sans" && face.status === "loaded") &&
+	document.fonts.check('16px "Niphra Sans"', document.querySelector("h1").textContent))`;
 
 describe("the page signed out", { skip: BROWSER_SKIP }, () => {
 	// t1271, ERNDL-1271 round 1: plain HTML in the brand's serif, backticks around `p4`, nothing of Elanor.
@@ -45,7 +45,7 @@ describe("the page signed out", { skip: BROWSER_SKIP }, () => {
 		for (const colorScheme of ["light", "dark"] as const) {
 			it(`is Elanor's empty state in the page's words, ${at}, ${colorScheme}`, async () => {
 				const page = await openPage(
-					{ plugins: [], as: { kind: "person", id: "anna", name: "Anna" }, viewport, colorScheme },
+					{ plugins: [], as: { kind: "person", person: ids.person("anna"), name: "Anna" }, viewport, colorScheme },
 					context,
 				);
 				try {
@@ -57,11 +57,11 @@ describe("the page signed out", { skip: BROWSER_SKIP }, () => {
 						title: messages("signedOut"),
 						descriptions: [messages("signInHere"), messages("ownerLink")],
 						canvas: true,
-						fonts: ["Inter Variable", true],
+						fonts: ["Niphra Sans", true],
 						fits: true,
 					});
-					// Inter's file actually loaded and drew the title (not a fallback's glyphs).
-					assert.equal(await page.browser.evaluate(INTER_LOADED), true);
+					// Niphra Sans's file actually loaded and drew the title (not a fallback's glyphs).
+					assert.equal(await page.browser.evaluate(SANS_LOADED), true);
 					assert.deepEqual(page.browser.errors, []);
 				} finally {
 					await page.close(context);
@@ -73,7 +73,7 @@ describe("the page signed out", { skip: BROWSER_SKIP }, () => {
 	// Mario, ERNDL-1271 polish: the page's history needs the Navigation API (Chrome 102, Safari 26.2, Firefox 147).
 	it("says the browser is too old where it has no Navigation API, and starts nothing", async () => {
 		const page = await openPage(
-			{ plugins: [], as: { kind: "person", id: "anna", name: "Anna" }, viewport: PHONE },
+			{ plugins: [], as: { kind: "person", person: ids.person("anna"), name: "Anna" }, viewport: PHONE },
 			context,
 		);
 		try {
@@ -87,7 +87,7 @@ describe("the page signed out", { skip: BROWSER_SKIP }, () => {
 				title: messages("tooOld"),
 				descriptions: [messages("updateBrowser")],
 				canvas: true,
-				fonts: ["Inter Variable", true],
+				fonts: ["Niphra Sans", true],
 				fits: true,
 			});
 			// No entry keyed, no link opened: nothing of the page started.

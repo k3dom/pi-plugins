@@ -1,11 +1,11 @@
-// A browser's window as the page's history owner sees it (`src/api/v1/page-history.ts`), recorded for the tests of the
-// owner and the sheets: entries with a URL, a state and a key; `pushState` and `replaceState` as the History API makes
-// them (a `navigate` event, then `currententrychange`, both at once); `navigation.traverseTo` in a later task, as a
-// browser traverses, aborted by the person's own traversal (`back`, `forward`, `traverse`); other page code's
+// A browser's window as the page's history owner sees it (`src/api/v1/web/page-history.ts`), recorded for the tests of
+// the owner and the sheets: entries with a URL, a state and a key; `pushState` and `replaceState` as the History API
+// makes them (a `navigate` event, then `currententrychange`, both at once); `navigation.traverseTo` in a later task, as
+// a browser traverses, aborted by the person's own traversal (`back`, `forward`, `traverse`); other page code's
 // `navigation.updateCurrentEntry` (`updateNavigationState`: `currententrychange` alone, of no navigation type); the
 // navigation that loaded the document (`navigation.activation`), as the test gives it.
 
-import type { EntryChange, HistoryNavigation, HistoryWindow, NavigationEvent } from "../src/api/v1/page-history.ts";
+import type { EntryChange, HistoryNavigation, HistoryWindow, NavigationEvent } from "../src/api/v1/web/page-history.ts";
 
 /** One history entry. */
 export type Entry = { url: string; state: unknown; readonly key: string };
@@ -46,8 +46,8 @@ export class RecordedWindow implements HistoryWindow {
 	};
 
 	readonly navigation = {
-		currentEntry: null as { readonly key: string; readonly index: number } | null,
-		entries: () => this.entries.map(({ key }) => ({ key })),
+		currentEntry: null as { readonly key: string; readonly index: number; readonly url: string } | null,
+		entries: () => this.entries.map(({ key, url }) => ({ key, url })),
 		activation: null as HistoryNavigation["activation"],
 		traverseTo: (key: string, { info }: { readonly info: unknown }) => {
 			this.calls.push(`traverseTo ${key}`);
@@ -145,7 +145,7 @@ export class RecordedWindow implements HistoryWindow {
 	#sync(): void {
 		const entry = this.entries[this.index]!;
 		this.history.state = entry.state;
-		this.navigation.currentEntry = { key: entry.key, index: this.index };
+		this.navigation.currentEntry = { key: entry.key, index: this.index, url: entry.url };
 	}
 }
 

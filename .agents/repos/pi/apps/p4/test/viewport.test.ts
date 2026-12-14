@@ -1,4 +1,4 @@
-// The viewport's form (`src/api/v1/viewport.ts`, `/v1/web`'s `useNarrowViewport`), in a browser on the base probe
+// The viewport's form (`src/api/v1/web/viewport.ts`, `/v1/web`'s `useNarrowViewport`), in a browser on the base probe
 // (`test/plugins/base-probe/`): one media query for the page, made at its first use, read by every render and
 // listened on by every subscriber (renders that have nothing to do with the viewport make none); the form exact at
 // 48rem both ways; an unmounted reader's listener removed and collected. Skipped without `P4_BROWSER_TESTS=1` and
@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/p4/v1";
-import { BROWSER_SKIP, DESKTOP, openPage } from "@earendil-works/p4/v1/testing";
+import { BROWSER_SKIP, DESKTOP, ids, openPage } from "@earendil-works/p4/v1/testing";
 
 /**
  * What the page runs before its own scripts: every `matchMedia` of the 48rem query counted, with weak references to
@@ -48,7 +48,7 @@ describe("the viewport's form", { skip: BROWSER_SKIP }, () => {
 			{
 				plugins: ["test/plugins/base-probe"],
 				leaveOut: ["chrome"],
-				as: { kind: "person", id: "anna", name: "Anna" },
+				as: { kind: "person", person: ids.person("anna"), name: "Anna" },
 				viewport: { ...DESKTOP, width: 767 },
 			},
 			context,
