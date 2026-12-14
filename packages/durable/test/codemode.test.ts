@@ -842,11 +842,18 @@ describe("durable code mode", () => {
 
 	it("times a script out across a restart, without admitting new calls", async () => {
 		const chat = codemodeChat();
+		// The deadline passes while the Harness is closed, on its clock, which the restart moves a minute past it: on the
+		// wall clock a 300 ms deadline also ran out before a loaded machine reached the script's first call, and the case
+		// waited for that call forever (ERNDL-1412).
+		let skipped = 0;
+		chat.setup.now = () => Date.now() + skipped;
 		const { harness, result } = await restart(
 			chat,
-			`// @options: {"timeout_ms": 300}
+			`// @options: {"timeout_ms": 60000}
 			await tools.hold({}); await tools.echo({ text: "late" });`,
-			() => new Promise((resolve) => setTimeout(resolve, 400)),
+			async () => {
+				skipped = 120_000;
+			},
 		);
 		expect(result.isError).toBe(true);
 		expect(result.text).toContain("deadline passed");
@@ -966,6 +973,53 @@ describe("durable code mode output and tool search", () => {
 		await harness.close(context);
 		return { text: message.content.map((item) => item.text ?? `<${item.type}>`).join(""), message };
 	}
+
+	// Regression for #12594: the VM gets only the retained text; the model gets the warning separately.
+	it("reports schema-less truncation and a supplied spill path outside the script value, also after replay", async () => {
+		const chat = codemodeChat();
+		addTool(chat.setup.registry, {
+			...tool("big", async () => ({
+				output: [{ type: "text", text: "one\ntwo" }],
+				diagnostics: [{ severity: "info", code: "full_output", message: "Full output: /tmp/big.txt" }],
+			})),
+			outputLimits: { maxLines: 1 },
+		});
+		const { harness, result } = await restart(
+			chat,
+			`const value = await tools.big({}); await tools.hold({}); return value.length;`,
+		);
+		expect(result).toEqual({
+			text: "4<harness>\n[warn] tools.big: Output truncated to its beginning: 1 lines, 3 bytes dropped\nFull output: /tmp/big.txt\n</harness>",
+			isError: false,
+		});
+		await harness.close(context);
+	});
+
+	it("does not warn when only a structured tool's model preview was cut", async () => {
+		const chat = codemodeChat();
+		addTool(chat.setup.registry, {
+			...tool("big", async () => ({
+				output: [{ type: "text", text: "one\ntwo" }],
+				structuredOutput: "whole value",
+			})),
+			structuredOutputSchema: str(),
+			outputLimits: { maxLines: 1 },
+		});
+		const { text } = await runScript(`return await tools.big({});`, chat);
+		expect(text).toMatch(/Output:\nwhole value$/);
+	});
+
+	it("bounds truncation warnings for fan-out calls even when the script emits nothing", async () => {
+		const chat = codemodeChat();
+		addTool(chat.setup.registry, {
+			...tool("big", async () => ({ output: [{ type: "text", text: "one\ntwo" }] })),
+			outputLimits: { maxLines: 1 },
+		});
+		const { text } = await runScript(`await Promise.all(Array.from({length: 12}, () => tools.big({})));`, chat);
+		expect(text.match(/\[warn\] tools\.big:/g)).toHaveLength(5);
+		expect(text).toContain("[warn] Additional nested calls with truncated output: 7.");
+		expect(text).not.toContain("Full output:");
+	});
 
 	it("lays out text items, console lines, and the returned value under a header", async () => {
 		const { text } = await runScript(`text("one"); console.log("log", 1); text({ two: 2 }); return "three";`);
@@ -1091,6 +1145,82 @@ describe("durable code mode output and tool search", () => {
 		expect(text).toContain('["later ran",true]');
 	});
 
+	it("waits for a pending namespace's tool, runs it once installed, and fails one the namespace never brings", async () => {
+		const chat = codemodeChat();
+		chat.holds.block = false;
+		const docs = { name: "docs", description: "Docs", pending: true };
+		chat.setup.registry.install(defineExtension({ name: "docs", namespace: docs }));
+		chat.setup.faux.setResponses([
+			script(
+				// Spelled differently: the call names the namespace and the rest as written, which resolves once installed.
+				`return [await tools.Docs.Search({ text: "a" }), await tools.docs__missing({}).catch((error) => error.message)];`,
+			),
+			DONE,
+		]);
+		// Hooks see the call under the tool's name, not as the script spelled it.
+		const hooked: string[] = [];
+		addHooks(chat.setup.registry, ToolTask, {
+			beforeTool: async (call) => {
+				if (call.parent !== undefined) hooked.push(call.name);
+				return undefined;
+			},
+		});
+		const { harness, root } = await openChat(await openNodeSqliteStorage(await sqlitePath()), chat.setup);
+		const submission = await root.submit({ type: "input", content: "go" }, context);
+		/** Waits until the nested call to `name` sleeps, waiting for its tool. */
+		const parked = (name: string) =>
+			eventually(async () =>
+				(await harness.inspect(context)).tasks.some((task) => {
+					const input = task.record.input as ToolTaskInput;
+					return task.state.kind === "sleeping" && input.kind === "nested" && input.call.name === name;
+				}),
+			);
+		await parked("docs__Search");
+		const search = tool("docs__search", async (args) => ({ output: [{ type: "text", text: `found ${args.text}` }] }));
+		chat.setup.registry.install(defineExtension({ name: "docs", namespace: docs, tools: [search] }));
+		await parked("docs__missing");
+		chat.setup.registry.install(
+			defineExtension({ name: "docs", namespace: { ...docs, pending: false }, tools: [search] }),
+		);
+		await submission.wait(context);
+		expect(await resultText(chat.setup, root)).toEqual({
+			text: '["found a","Tool docs__missing is not available: docs has no such tool. Its tools: docs__search"]',
+			isError: false,
+		});
+		expect(hooked).toEqual(["docs__search"]);
+		await harness.close(context);
+	});
+
+	it("fails a call to a namespace still connecting after a minute, saying so", async () => {
+		const chat = codemodeChat();
+		chat.holds.block = false;
+		let now = Date.now();
+		chat.setup.now = () => now;
+		const blender = { name: "blender", description: "Blender", pending: true };
+		chat.setup.registry.install(defineExtension({ name: "blender", namespace: blender }));
+		chat.setup.faux.setResponses([
+			script(`return await tools.blender.render({}).catch((error) => error.message);`),
+			DONE,
+		]);
+		const { harness, root } = await openChat(await openNodeSqliteStorage(await sqlitePath()), chat.setup);
+		const submission = await root.submit({ type: "input", content: "go" }, context);
+		await eventually(async () =>
+			(await harness.inspect(context)).tasks.some((task) => {
+				const input = task.record.input as ToolTaskInput;
+				return task.state.kind === "sleeping" && input.kind === "nested" && input.call.name === "blender__render";
+			}),
+		);
+		now += 61_000;
+		// Any registry change wakes the parked call to look again.
+		chat.setup.registry.install(defineExtension({ name: "other" }));
+		await submission.wait(context);
+		expect(await resultText(chat.setup, root)).toEqual({
+			text: "Tool blender__render is not available: blender is still connecting after a minute",
+			isError: false,
+		});
+		await harness.close(context);
+	});
+
 	it("reports a failed script with its error and the calls already made", async () => {
 		const { text, message } = await runScript(`await tools.echo({ text: "a" }); throw new Error("boom");`);
 		expect(message.isError).toBe(true);
@@ -1099,7 +1229,7 @@ describe("durable code mode output and tool search", () => {
 		expect(text).toContain("Tool calls made before the failure (they are not undone): echo (ok)");
 	});
 
-	it("finds tools with searchTools(), describeTool(), and describeNamespace(), and lists them in ALL_TOOLS", async () => {
+	it("finds tools with api(), searchTools(), describeTool(), and describeNamespace(), and lists them in ALL_TOOLS", async () => {
 		const chat = codemodeChat();
 		// The namespace is the extension's: its tools belong to it whatever their names.
 		chat.setup.registry.install(
@@ -1130,6 +1260,7 @@ describe("durable code mode output and tool search", () => {
 				namespace: await describeNamespace("github"),
 				empty: await describeNamespace("linear"),
 				all: ALL_TOOLS.map((tool) => tool.name).includes("list_issues"),
+				api: await api("GitHub", { query: "issues" }),
 			};`,
 			chat,
 		);
@@ -1147,6 +1278,10 @@ describe("durable code mode output and tool search", () => {
 			},
 			empty: { name: "linear", description: "Linear: sign in first.", tools: [] },
 			all: true,
+			api: [
+				"// github\n// Pass the repository as owner/name.\n// list_issues\ntools.list_issues(args: { text?: string; id?: number }): Promise<string>;",
+				'// best matches for "issues"\n// list_issues\ntools.list_issues(args: { text?: string; id?: number }): Promise<string>;',
+			].join("\n\n"),
 		});
 	});
 });
