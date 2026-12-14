@@ -1,86 +1,79 @@
-// The providers plugin's tests' server: the things plugin's test host (`world`) with the providers plugin's server
-// facet, the base's runtime as far as the providers plugin reads it (the host, for holds that outlive a call), and a
-// test plugin that serves `SessionAgent` from the answers a test sets (ERNDL-1250 serves it in a Pi) and adds test
-// providers (`ModelProviderTypes`) with their flows; with what the cases set up there: people, workspaces with a
-// session's agent put in, sign-ins run to their attempt, model providers made by a person.
-
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
 	type AuthPrompt,
-	and,
-	arr,
 	type Ctx,
 	BACKGROUND_CONTEXT as context,
 	defineFacet,
-	defineTable,
-	eq,
 	type Host,
-	json,
-	local,
-	method,
-	obj,
-	opt,
+	type KindName,
 	type P4Principal,
 	type PluginFacet,
 	type Provider,
-	queries,
-	query,
 	type Reference,
-	str,
+	type SessionId,
+	sessionOf,
 	until,
+	type WorkspaceId,
 } from "@earendil-works/p4/v1";
-import { ServerRuntime, SessionAgent } from "@earendil-works/p4/v1/server";
-import { ThingsStore } from "../../things/contract.server.ts";
-import { type World, world } from "../../things/test/world.ts";
-import { CredentialFlows, ModelProviderTypes } from "../contract.server.ts";
-import { type Attempt, CredentialSignIn } from "../contract.ts";
+import { type Attempt, type AttemptId, CredentialSignIn, type FlowName, flowOf } from "@earendil-works/p4/v1/auth";
+import { CredentialFlows } from "@earendil-works/p4/v1/server/auth";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
+import { builtInPlugin, ids, pluginFacet, type TestThings, thingsStore } from "@earendil-works/p4/v1/testing";
+import { agentThingOf } from "../../../test/sessions-server.ts";
+import { BY, editorIn } from "../../../test/things/kind-server.ts";
+import { Board } from "../../../test/things/kinds.ts";
+import type { World } from "../../../test/things/world.ts";
+import { vaultRoot, vaultWorld } from "../../../test/vault-world.ts";
+import { ModelProviderTypes } from "../contract.server.ts";
+import { ModelProviderV1, type ProviderId } from "../contract.ts";
 import { modelProviderFlow, type SignInLabels } from "../credential-flows.ts";
 import providersFacet from "../server.ts";
+import { own } from "./own-ids.ts";
 
 /** A person's principal. */
 export type Person = Extract<P4Principal, { kind: "person" }>;
 
-/** Who sets things up in the tests. */
-const BY = { kind: "plugin", plugin: "test" } as const;
-
-/** The test's `SessionAgent` answers: who is let in on a session's agent thing, with which ticks. */
-const TestAgents = local("providers-test.agents", {
-	version: 1,
-	params: {},
-	members: {
-		answers: queries(obj({ ticks: arr(str()) }), { one: obj({ session: str(), caller: str() }) }),
-		letIn: method(obj({ session: str(), caller: str(), ticks: opt(arr(str())) })),
-		shut: method(obj({ session: str(), caller: str() })),
-	},
-});
-
 /** A test provider and the flow name it signs in as (a test kind's, or a flow of no model provider). */
-export type TestProvider = { readonly flow: string; readonly provider: Provider };
+export type TestProvider = { readonly flow: FlowName; readonly provider: Provider };
 
-/** The providers plugin and the things plugin on a test host, with what the cases set up there. */
+/** Providers, Auth and Things on a test host, with what the cases set up there. */
 export type ProvidersServer = {
 	readonly w: World;
 	readonly host: Host<P4Principal>;
-	readonly things: Reference<typeof ThingsStore>;
+	readonly things: TestThings;
 	/** Pi's workspace, the root. */
-	readonly pi: string;
+	readonly pi: WorkspaceId;
 	/** Makes person `name`, put into `workspace` (Pi by default); their principal. */
-	person(name: string, workspace?: string): Promise<Person>;
+	person(name: string, workspace?: WorkspaceId): Promise<Person>;
 	/**
-	 * A session's workspace: a plain workspace named `name` under `parent` (Pi) with the agent of the session of its id
-	 * put in (a session's workspace has the session's id); its id.
+	 * A session named `name` under `parent` (Pi), made by the sessions plugin's session kind (its agent thing and its
+	 * own agents' row in its make's commit): what a worker's harness needs, the session's objects; its id.
 	 */
-	workspace(name: string, parent?: string): Promise<string>;
-	/** Lets `principal` in on session `session`'s agent thing (`SessionAgent` answers it), or takes them out. */
-	agent(session: string, principal: P4Principal, letIn: boolean): Promise<void>;
+	session(name: string, parent?: WorkspaceId): Promise<SessionId>;
+	/**
+	 * A session as `session` makes it: where its own agents are let in on its agent thing (`SessionAccess` answers
+	 * them); its id.
+	 */
+	workspace(name: string, parent?: WorkspaceId): Promise<SessionId>;
+	/**
+	 * Lets `principal` in on session `session`'s agent thing (a Viewer row on it: `SessionAccess` answers it), or takes
+	 * them out (a None row).
+	 */
+	agent(session: SessionId, principal: P4Principal, letIn: boolean): Promise<void>;
 	/** Runs `fn` as `principal` with their `CredentialSignIn`. */
 	signInAs<T>(
 		principal: P4Principal,
 		fn: (sign: Reference<typeof CredentialSignIn>, ctx: Ctx<P4Principal>) => Promise<T>,
 	): Promise<T>;
 	/** `person` signs in to `flow` by `method`, answering each question with `answer`: the finished attempt's id. */
-	signIn(person: Person, flow: string, method: string, answer?: string): Promise<string>;
-	/** `person` makes a model provider of kind `kind` named `name` in `workspace`, signing in first (an API key). */
-	make(person: Person, workspace: string, kind: string, name?: string): Promise<string>;
+	signIn(person: Person, flow: FlowName, method: string, answer?: string): Promise<AttemptId>;
+	/** `person` makes a model provider of kind `Kind` named `name` in `workspace`, signing in first (an API key). */
+	make(person: Person, workspace: WorkspaceId, Kind: { readonly name: KindName }, name?: string): Promise<ProviderId>;
+	/** An ordinary Thing in Pi, for store tests that don't need a sign-in or provider kind: their model provider. */
+	thing(): Promise<ProviderId>;
+	/** Opens the same stores and file vault on a fresh server host. */
+	restart(): Promise<ProvidersServer>;
 	close(): Promise<void>;
 };
 
@@ -92,34 +85,42 @@ export async function providersServer(
 	providers: readonly TestProvider[] = [],
 	more: readonly PluginFacet<P4Principal>[] = [],
 ): Promise<ProvidersServer> {
-	// The host the runtime hands over, once the world made it (a hold that outlives a call roots there).
-	const runtime: { host?: Host<P4Principal> } = {};
-	const facets: PluginFacet<P4Principal>[] = [
-		{
-			name: "p4.server",
-			facet: defineFacet((host) =>
-				host.serve(ServerRuntime, {
-					// The things plugin reads its machine; the providers plugin its host.
-					compose: () =>
-						({
-							machine: { user: "ann", hostname: "test" },
-							get host() {
-								return runtime.host;
-							},
-						}) as unknown as ServerRuntime,
-				}),
-			),
-		},
-		{ name: "@earendil-works/p4-providers", facet: providersFacet },
-		{ name: "providers-test", facet: testFacet(providers) },
-		...more,
-	];
-	const w = await world(context, facets);
-	runtime.host = w.host;
+	const root = await vaultRoot("p4-providers");
+	return startProvidersServer(root, providers, more);
+}
+
+/** Starts it as `providersServer` does on the data directory under `root` (`root/data`: an old store put there). */
+export function providersServerIn(root: string): Promise<ProvidersServer> {
+	return startProvidersServer(root, [], []);
+}
+
+async function startProvidersServer(
+	root: string,
+	providers: readonly TestProvider[],
+	more: readonly PluginFacet<P4Principal>[],
+): Promise<ProvidersServer> {
+	const { w, stop, close } = await vaultWorld(
+		root,
+		[
+			await pluginFacet(builtInPlugin("sessions"), "server", context),
+			await pluginFacet(builtInPlugin("auth"), "server", context),
+			{ name: "pi.providers", facet: providersFacet },
+			await pluginFacet(builtInPlugin("secrets"), "server", context),
+			{ name: "providers-test", facet: testFacet(providers) },
+			...more,
+		],
+		{ home: ids.folder(join(root, "home")) },
+	);
 	const { host } = w;
-	const things = await host.get(ThingsStore, {}, context);
-	const pi = (await things.workspaces.children.page({ parent: "" }, 1, context)).items[0]!.workspace;
-	const agents = await host.get(TestAgents, {}, context);
+	const things = await thingsStore(host, context);
+	const pi = things.pi;
+	const session = async (name: string, parent: WorkspaceId = pi) =>
+		sessionOf(
+			await things.makeWorkspace(
+				{ kind: SessionWorkspace.name, workspace: parent, name, input: {}, by: BY },
+				context,
+			),
+		);
 	const signInAs: ProvidersServer["signInAs"] = (principal, fn) =>
 		host.root(async (ctx) => fn(await ctx.get(CredentialSignIn, {}), ctx), context, { principal });
 	const signIn: ProvidersServer["signIn"] = (person, flow, method, answer = "sk-test") =>
@@ -130,10 +131,10 @@ export async function providersServer(
 				if (now?.status === "done") return attempt;
 				if (now?.status !== "working" || now.prompt === null)
 					throw new Error(`sign-in ended: ${JSON.stringify(now)}`);
-				await sign.answer({ prompt: now.prompt.id, value: answer }, ctx);
+				await sign.answer({ prompt: now.prompt.prompt, value: answer }, ctx);
 				await until(
 					sign.attempt,
-					(value) => value?.status !== "working" || value.prompt?.id !== now.prompt?.id,
+					(value) => value?.status !== "working" || value.prompt?.prompt !== now.prompt?.prompt,
 					ctx,
 				);
 			}
@@ -143,94 +144,74 @@ export async function providersServer(
 		host,
 		things,
 		pi,
-		person: async (name, workspace = pi) => {
-			const id = await things.createPerson({ name, madeBy: BY }, context);
-			await things.putParty({ workspace, party: { kind: "person", person: id }, source: BY }, context);
-			return { kind: "person", id, name };
-		},
-		workspace: async (name, parent = pi) => {
-			const id = await things.makeWorkspace(
-				{ kind: "things.plain", workspace: parent, name, input: {}, by: BY },
+		person: (name, workspace = pi) => editorIn(things, name, workspace, context),
+		session,
+		workspace: session,
+		agent: async (session, principal, letIn) => {
+			const party =
+				principal.kind === "person"
+					? ({ kind: "person", person: principal.person } as const)
+					: principal.kind === "worker"
+						? ({ kind: "agent", session: principal.session } as const)
+						: undefined;
+			if (party === undefined) throw new Error("providers world: the server is let in everywhere");
+			const thing = await agentThingOf(host, session, context);
+			await things.setRole(
+				{ workspace: session, thing, party, role: letIn ? "viewer" : "none", source: BY, by: BY },
 				context,
 			);
-			await things.putParty({ workspace: id, party: { kind: "agent", session: id }, source: BY }, context);
-			return id;
-		},
-		agent: async (session, principal, letIn) => {
-			const caller =
-				principal.kind === "person"
-					? `person:${principal.id}`
-					: principal.kind === "worker"
-						? `worker:${principal.session}`
-						: "server";
-			if (letIn) await agents.letIn({ session, caller }, context);
-			else await agents.shut({ session, caller }, context);
 		},
 		signInAs,
 		signIn,
-		make: async (person, workspace, kind, name = "Model provider") => {
-			const flow = kind;
-			const attempt = await signIn(person, flow, "api_key");
-			return things.make(
-				{ kind, name, workspace, input: { attempt }, by: { kind: "person", person: person.id } },
+		make: async (person, workspace, Kind, name = "Model provider") => {
+			const attempt = await signIn(person, flowOf(Kind), "api_key");
+			const made = await things.make(
+				{ kind: Kind.name, name, workspace, input: { attempt }, by: { kind: "person", person: person.person } },
 				context,
 			);
+			// A thing of a model provider kind: the test's model provider.
+			return ids.thing(made, ModelProviderV1);
 		},
-		close: () => w.close(context),
+		thing: async () => {
+			const made = await things.make(
+				{ kind: Board.name, workspace: pi, name: "Secret Thing", input: {}, by: BY },
+				context,
+			);
+			// The store tests' model provider: the store keys its rows by any thing's id.
+			return ids.thing(made, ModelProviderV1);
+		},
+		restart: async () => {
+			await stop();
+			return startProvidersServer(root, providers, more);
+		},
+		close,
 	};
 }
 
+/** Reads a provider's private persisted row without using its public projection. */
+export function storedProvider(w: Pick<World, "path">, provider: ProviderId) {
+	using db = new DatabaseSync(w.path, { readOnly: true });
+	return db
+		.prepare(`SELECT * FROM "pi.providers.model-providers:pi.providers.model-providers" WHERE provider = ?`)
+		.get(provider);
+}
+
 /** Whether `value` is attempt `attempt` waiting for an answer, done, or ended. */
-function settled(value: Attempt | null, attempt: string): boolean {
+function settled(value: Attempt | null, attempt: AttemptId): boolean {
 	if (value === null || value.attempt !== attempt) return false;
 	return value.status !== "working" || value.prompt !== null;
 }
 
-/** One row per caller let in on a session's agent thing, with its ticks. */
-const Answers = defineTable("providers-test.answers", {
-	version: 1,
-	columns: { session: str(), caller: str(), ticks: json(arr(str()), { version: 1 }) },
-	key: ["session", "caller"],
-});
-
-/** The test plugin: `SessionAgent` from the answers a test set, and the test providers with their flows. */
+/** The test plugin: the test providers with their flows. */
 function testFacet(providers: readonly TestProvider[]) {
-	return defineFacet((host, self) => {
-		host.serve(TestAgents, (_params, object) => {
-			const answers = object.table(Answers);
-			return {
-				answers: object.queries(
-					answers,
-					{ map: ({ ticks }) => ({ ticks }), reads: ["ticks"] },
-					{
-						// The key.
-						one: ({ session, caller }: { session: string; caller: string }) =>
-							query(Answers).where((a) => and(eq(a.session, session), eq(a.caller, caller))),
-					},
-				),
-				letIn: ({ session, caller, ticks }, ctx) =>
-					object.tx(async (tx) => {
-						tx.put(answers, { session, caller, ticks: ticks ?? ["read"] });
-						return null;
-					}, ctx),
-				shut: ({ session, caller }, ctx) =>
-					object.tx(async (tx) => {
-						tx.delete(answers, { session, caller });
-						return null;
-					}, ctx),
-			};
-		});
-		host.serve(SessionAgent, ({ session, caller }, _principal, object) => {
-			const rows = object.liveQuery(object.get(TestAgents, {}).answers.one, { session, caller }, { first: 1 });
-			return {
-				answer: object.derive([rows], ([{ rows: found }]) =>
-					found[0] === undefined ? null : { agent: `agent-of-${session}`, ticks: found[0].ticks },
-				),
-			};
-		});
+	return defineFacet((_host, self) => {
 		self.contribute(
 			ModelProviderTypes,
-			providers.map(({ provider }) => ({ id: provider.id, name: provider.name, load: async () => provider })),
+			providers.map(({ provider }) => ({
+				providerType: own.providerType(provider.id),
+				name: provider.name,
+				load: async () => provider,
+			})),
 		);
 		self.contribute(
 			CredentialFlows,

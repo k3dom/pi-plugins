@@ -1,4 +1,4 @@
-// The sign-in plugin's promised server objects (`/v1/server`, target §10; ERNDL-1272's core): `SignIns` (the
+// The sign-in plugin's contract for server code (`@earendil-works/p4/v1/server/sign-in`, target §10): `SignIns` (the
 // sign-ins: one row each, a token `<id>.<secret>` whose secret is kept only as its hash), `SignInFlow` (what a provider
 // calls once someone proved who they are: an identity to a person, a sign-in issued) and `SignInProviders` (the
 // registry each provider contributes its title and routes to, served under `/_p4/sign-in/<name>/`). Server code only:
@@ -8,46 +8,58 @@ import type { Ctx } from "@earendil-works/p4/v1";
 import {
 	arr,
 	bool,
-	defineRegistry,
-	local,
+	EpochMs,
 	type MessageData,
 	method,
 	nul,
-	num,
 	obj,
 	oneOf,
 	opt,
 	P4Principal,
+	PersonId,
 	queries,
+	SignInId,
+	type Static,
 	str,
 	union,
 } from "@earendil-works/p4/v1";
 import type { HttpRequest, HttpResponse } from "@earendil-works/p4/v1/server";
+import { signInPlugin } from "./plugin.ts";
 
 /** Where every provider's routes live: `/_p4/sign-in/<name>/` and below, public. */
 export const SIGN_IN_PREFIX = "/_p4/sign-in/";
 
 /** A person's id, as `SignIns` selects by it: never empty. */
-const PersonId = str({ min: 1 });
+const SignedInPerson = str<PersonId>({ min: 1 });
 
 /** A sign-in as `SignIns` shows it: never its token or hash. */
 const SignInRow = obj({
-	id: str(),
+	signIn: SignInId,
 	/** The identity it signed in as: the provider (`owner`, a plugin's) and the subject that proved it. */
 	provider: str(),
 	subject: str(),
 	label: str(),
 	kind: oneOf("browser", "device"),
 	principal: P4Principal,
-	created: num(),
-	lastUsed: num(),
+	createdAt: EpochMs,
+	lastUsedAt: EpochMs,
 });
 
 /**
- * The server's sign-ins (one per server): their rows as named queries, issue, verify, revoke, and single-use URL tokens
- * for navigations that carry no header (a download, a terminal attach).
+ * How long a URL token lasts: `once`, its first request within 60 s (a link followed at once: a download, an attach);
+ * `hour` and `day`, every request within an hour or a day (what a media element's ranged reads need: each seek is a
+ * request of its own).
  */
-export const SignIns = local("sign-in.sign-ins", {
+export const UrlTokenLasts = oneOf("once", "hour", "day");
+
+/** How long a URL token lasts (see `UrlTokenLasts`). */
+export type UrlTokenLasts = Static<typeof UrlTokenLasts>;
+
+/**
+ * The server's sign-ins (one per server): their rows as named queries, issue, verify, revoke, and URL tokens for
+ * navigations that carry no header (a download, a terminal attach, a media element's reads).
+ */
+export const SignIns = signInPlugin.local("sign-ins", {
 	version: 1,
 	params: {},
 	members: {
@@ -56,39 +68,46 @@ export const SignIns = local("sign-in.sign-ins", {
 		 * `by_person_last_used`); `ofIdentity`, one identity's (index `by_identity`); `all`, every one, by id.
 		 */
 		rows: queries(SignInRow, {
-			ofPersonByLastUse: obj({ person: PersonId }),
+			ofPersonByLastUse: obj({ person: SignedInPerson }),
 			ofIdentity: obj({ provider: str(), subject: str() }),
 			all: obj({}),
 		}),
 		/**
-		 * A new sign-in for person `person` (its id and name now) as identity (`provider`, `subject`): its id and its
+		 * A new sign-in for person `person` (named `name` now) as identity (`provider`, `subject`): its id and its
 		 * token (shown once, kept only hashed). The principal it authenticates as is that person's, with the sign-in's
 		 * id (`signIn`).
 		 */
 		issue: method(
 			obj({
-				person: obj({ id: PersonId, name: str() }),
+				person: SignedInPerson,
+				name: str(),
 				provider: str(),
 				subject: str(),
 				label: str(),
 				kind: oneOf("browser", "device"),
 			}),
-			obj({ id: str(), token: str() }),
+			obj({ signIn: SignInId, token: str() }),
 		),
 		/** The principal `token` authenticates as, or `null` (unknown, revoked, expired, malformed). */
 		verify: method(str(), union([P4Principal, nul()])),
 		/**
-		 * Ends sign-in `id` of person `person` at once: its token authenticates nothing more, and its open links close.
-		 * Whether it ended one: `false` when `person` has no sign-in `id` (another's is never ended).
+		 * Ends sign-in `signIn` of person `person` at once: its token authenticates nothing more, and its open links
+		 * close. Whether it ended one: `false` when `person` has no sign-in `signIn` (another's is never ended).
 		 */
-		revoke: method(obj({ person: PersonId, id: str() }), bool()),
-		/** Ends every sign-in of the persons `persons` (a cleanup's sign-outs), in one write. */
-		revokeOf: method(obj({ persons: arr(PersonId) })),
+		revoke: method(obj({ person: SignedInPerson, signIn: SignInId }), bool()),
 		/**
-		 * A single-use URL for `path` that authenticates as sign-in `signIn` (the person calling, passed by the object
-		 * that asks): valid 60 s (a link is followed at once), used up by its first request.
+		 * Ends every sign-in of the persons `persons` (removed from the Pi, or an owner's End sign-ins), in one write.
+		 *
 		 */
-		urlToken: method(obj({ signIn: str(), path: str({ min: 1 }) }), obj({ url: str() })),
+		revokeOf: method(obj({ persons: arr(SignedInPerson) })),
+		/**
+		 * A URL for `path` that authenticates as sign-in `signIn` (the person calling, passed by the object that asks),
+		 * lasting as `lasts` says (`once` when left out); it ends with its sign-in.
+		 */
+		urlToken: method(
+			obj({ signIn: SignInId, path: str({ min: 1 }), lasts: opt(UrlTokenLasts) }),
+			obj({ url: str() }),
+		),
 	},
 });
 
@@ -96,20 +115,20 @@ export const SignIns = local("sign-in.sign-ins", {
 const Completed = union([
 	obj({
 		kind: oneOf("signed-in"),
-		person: str(),
-		issued: obj({ id: str(), token: str() }),
+		person: PersonId,
+		issued: obj({ signIn: SignInId, token: str() }),
 	}),
 	obj({ kind: oneOf("refused"), reason: oneOf("unknown", "removed") }),
 ]);
 
 /**
- * What a provider calls once someone proved who they are (ERNDL-1272): `complete` maps the identity (provider,
+ * What a provider calls once someone proved who they are: `complete` maps the identity (provider,
  * subject) to a person (making one for a new subject with `makes: "person"`, refusing it with `"none"`), replaces the
  * provider's groups of that person when it names them, and issues a sign-in; `identify` maps an identity to a person
  * the provider already knows (the owner link's: the machine's owner); `revokeIdentity` ends every sign-in of an
  * identity.
  */
-export const SignInFlow = local("sign-in.flow", {
+export const SignInFlow = signInPlugin.local("flow", {
 	version: 1,
 	params: {},
 	members: {
@@ -125,7 +144,7 @@ export const SignInFlow = local("sign-in.flow", {
 			}),
 			Completed,
 		),
-		identify: method(obj({ provider: str({ min: 1 }), subject: str({ min: 1 }), person: PersonId })),
+		identify: method(obj({ provider: str({ min: 1 }), subject: str({ min: 1 }), person: SignedInPerson })),
 		revokeIdentity: method(obj({ provider: str({ min: 1 }), subject: str({ min: 1 }) })),
 	},
 });
@@ -144,7 +163,6 @@ export type SignInProvider = {
 };
 
 /** Every sign-in provider by name: one value per provider; a second of one name is reported, the first kept. */
-export const SignInProviders = defineRegistry<SignInProvider, ReadonlyMap<string, SignInProvider>>(
-	"sign-in.providers",
-	{ version: 1 },
-);
+export const SignInProviders = signInPlugin.registry<SignInProvider, ReadonlyMap<string, SignInProvider>>("providers", {
+	version: 1,
+});

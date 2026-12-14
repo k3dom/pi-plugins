@@ -6,17 +6,17 @@
 
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { BACKGROUND_CONTEXT as context, defineFacet, defineThing, obj, str } from "@earendil-works/p4/v1";
+import { BACKGROUND_CONTEXT as context, defineFacet, obj, plugin, str } from "@earendil-works/p4/v1";
 import {
 	type ConversationId,
 	defineExtension,
-	defineTool,
 	fauxAssistantMessage,
 	fauxText,
 	fauxToolCall,
-	HarnessPlugins,
 	ROOT_CONVERSATION_ID,
 } from "@earendil-works/p4/v1/worker";
+import { HarnessPlugins } from "../contract.worker.ts";
+import { defineTool } from "../harness-part.ts";
 import { installedTool } from "../installed-tool.ts";
 import {
 	FAUX,
@@ -26,8 +26,11 @@ import {
 	ModelProviderKind,
 	PROVIDER,
 	partFacet,
+	SENDER,
 	SETTINGS,
 } from "./world.ts";
+
+const testNames = plugin("test");
 
 let world: HarnessWorld | undefined;
 
@@ -38,7 +41,7 @@ afterEach(async () => {
 
 /** A kind tool behind code mode: a read that is safe to replay. */
 const listTool = defineTool({
-	name: "books_list",
+	name: "books__list",
 	description: "Lists the books.",
 	parameters: obj({ shelf: str() }),
 	structuredOutputSchema: obj({ shelf: str() }),
@@ -91,7 +94,7 @@ describe("installing a part's tool", () => {
 });
 
 /** The `main` case's kind: a subagent tool, and a main-only tool the model and scripts can call. */
-const Desk = defineThing("test.desk", { version: 1, ticks: {}, input: obj({}) });
+const Desk = testNames.thing("desk", { version: 1, ticks: {}, input: obj({}) });
 
 describe("a tool kept to the main conversation", () => {
 	for (const given of ["a kind's part", "an always-installed extension"] as const) {
@@ -163,7 +166,7 @@ async function mainOnly(given: "a kind's part" | "an always-installed extension"
 		}),
 		fauxAssistantMessage([fauxText("ok")]),
 	]);
-	const id = await harness.submit(undefined, { text: "go", requestId: "r-main" }, context);
+	const id = await harness.submit(undefined, { text: "go", requestId: "r-main", author: SENDER }, context);
 	assert.equal((await (await harness.durable.submission(id, context))!.wait(context)).status, "done");
 	const results = async (conversation: ConversationId) =>
 		(await (await harness.durable.conversation(conversation, context))!.context(context)).messages.flatMap(

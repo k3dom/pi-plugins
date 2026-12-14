@@ -39,6 +39,8 @@ import { ownedSlice } from "@earendil-works/chord/delta";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
+import { DISCOVERY_GLOBALS, type DiscoveryGlobal, discover } from "@earendil-works/pi-codemode/discovery";
+import { pendingNamespaceOf } from "@earendil-works/pi-codemode/names";
 import type {
 	CodemodeHostCall,
 	CodemodeOutcome,
@@ -52,6 +54,7 @@ import { defineDoc } from "../documents.ts";
 import type { ExecutionEnv } from "../env/index.ts";
 import { errorMessage } from "../errors.ts";
 import { defineExtension, defineTool, section } from "../harness/define.ts";
+import { pendingNamespaces } from "../harness/namespaces.ts";
 import { NestedCallDoc, type ToolTaskInput } from "../harness/tool.ts";
 import type {
 	Extension,
@@ -61,14 +64,12 @@ import type {
 	ToolExecutionResult,
 	ToolRegistration,
 } from "../harness/types.ts";
-import { rankDocuments } from "../search.ts";
 import type { JsonObject } from "../types.ts";
 import {
 	codemodeDescription,
 	codemodeSection,
 	DEFAULT_CODEMODE_INLINE_BUDGET,
-	declaredNamespaces,
-	namespacesOf,
+	discoveryCatalog,
 	sampleOf,
 } from "./describe.ts";
 import {
@@ -86,17 +87,15 @@ import { DEFAULT_MAX_OUTPUT_TOKENS, formatResult, type OutputFile } from "./outp
  * Version of everything in this module that turns stored results into what a script sees: result mapping, globals,
  * start data. Bump it when that changes, so a call started before an upgrade is not replayed by different code.
  */
-export const CODEMODE_MODULE_VERSION = 2;
+export const CODEMODE_MODULE_VERSION = 3;
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
-/** One tool as the script sees it: `tools.<jsName>`. */
 /**
- * `structured`: the tool declares `structuredOutputSchema`, so an error result with a value resolves with it.
- * `hidden`: an internal tool of this extension (`pi.codemode.*`), which scripts reach only through a global such as
- * `models.classify()`; never in `tools`, `ALL_TOOLS`, or tool search.
+ * One tool as the script sees it: `tools.<jsName>`. `hidden`: an internal tool of this extension (`pi.codemode.*`),
+ * which scripts reach only through a global such as `models.classify()`; never in `tools`, `ALL_TOOLS`, or tool search.
  */
-type DeclaredTool = { name: string; jsName: string; description: string; structured?: true; hidden?: true };
+type DeclaredTool = { name: string; jsName: string; description: string; hidden?: true };
 
 /** What a call starts with; a rerun starts the VM from exactly this. */
 type Start = {
@@ -108,11 +107,8 @@ type Start = {
 	/** `startedAt + timeout_ms` when the script set one. */
 	deadline?: number;
 	tools: DeclaredTool[];
-	/**
-	 * The namespaces the selected extensions declare (`Extension.namespace`), with their tools, as `describeNamespace()`
-	 * and `searchTools()` see them; a namespace without tools yet is listed too.
-	 */
-	namespaces: { name: string; description?: string; instructions?: string; tools: string[] }[];
+	/** Namespaces whose tools may still arrive (`ToolNamespace.pending`): the script calls their tools by name. */
+	pendingNamespaces: string[];
 	globals: { name: string; spread: boolean }[];
 	/** `max_output_tokens` of the script's options line, or the default. */
 	maxOutputTokens: number;
@@ -224,7 +220,7 @@ export type CodemodeToolInput = Static<typeof codemodeSchema>;
 export type CodemodeToolOptions = {
 	/** Runs the scripts: `CodemodeSandbox` on Node, `RemoteCodemodeSandbox` on Cloudflare. */
 	readonly sandbox: CodemodeSandboxBase;
-	/** Estimated tokens the tool declarations in the `codemode` section may use. Default 3000. */
+	/** Estimated tokens the tool declarations in the `codemode` section may use. Default 0: namespaces and names only. */
 	readonly inlineBudget?: number;
 	/** Give scripts `models.*`: the model catalog, classifiers, and image generation. Default true. */
 	readonly models?: boolean;
@@ -234,10 +230,6 @@ export type CodemodeToolOptions = {
 
 /** Outputs bounded by the script's own token budget; the Harness's limits only stop a runaway. */
 const OUTPUT_LIMITS = { maxBytes: 4 * 1024 * 1024, maxLines: 100_000 } as const;
-
-/** Globals for finding tools, answered from the start data, so a replay sees what the first run saw. */
-const DISCOVERY_GLOBALS = ["searchTools", "describeTool", "describeNamespace"] as const;
-const DEFAULT_SEARCH_LIMIT = 8;
 
 /** The code mode tool. Scripts call the conversation's callable tools as `tools.<name>(args)`. */
 export function createCodemodeTool(options: CodemodeToolOptions): ToolRegistration<typeof codemodeSchema> {
@@ -262,16 +254,22 @@ export function createCodemodeExtension(options: CodemodeToolOptions): Extension
 		name: "codemode",
 		tools: [createCodemodeTool(options), ...(options.models === false ? [] : createModelTools())],
 		sections: [
-			section("codemode", (input) =>
-				codemodeSection(
-					// Deferred tools are found with `searchTools()`, as the coding agent leaves them out too.
-					input.agent.callable.filter(
-						(tool) => !tool.name.startsWith(CODEMODE_INTERNAL_PREFIX) && tool.deferred !== true,
-					),
+			section("codemode", (input) => {
+				// Deferred tools are found with `api()`, also once `tool_search` offered them, so loading one leaves the
+				// section as it was; the tools the model is offered it knows already, but for what they resolve to in scripts.
+				const callable = input.agent.callable.filter(
+					(tool) => !tool.name.startsWith(CODEMODE_INTERNAL_PREFIX) && tool.deferred !== true,
+				);
+				const offered = callable.filter((tool) =>
+					input.agent.tools.some((candidate) => candidate.name === tool.name),
+				);
+				return codemodeSection(
+					callable.filter((tool) => !offered.includes(tool)),
 					input.agent.extensions,
 					options.inlineBudget ?? DEFAULT_CODEMODE_INLINE_BUDGET,
-				),
-			),
+					offered,
+				);
+			}),
 		],
 	});
 }
@@ -384,25 +382,15 @@ class CodemodeCall {
 			name: tool.name,
 			jsName: toCodemodeIdentifier(tool.name),
 			description: sampleOf(tool),
-			...(tool.structuredOutputSchema === undefined ? {} : { structured: true as const }),
 			...(tool.name.startsWith(CODEMODE_INTERNAL_PREFIX) ? { hidden: true as const } : {}),
 		}));
-		const callable = agent.callable.filter((tool) => !tool.name.startsWith(CODEMODE_INTERNAL_PREFIX));
+		const pending = pendingNamespaces(agent.extensions);
 		const models = this.options.models === false ? [] : [...CATALOG_GLOBALS, ...Object.keys(MODEL_CALLS)];
 		const globals = [
 			...DISCOVERY_GLOBALS.map((name) => ({ name, spread: true })),
 			...models.map((name) => ({ name, spread: true })),
 			...(this.options.globals ?? []).map((global) => ({ name: global.name, spread: global.spread === true })),
 		];
-		const toolNamespaces = namespacesOf(agent.extensions);
-		const namespaces: Start["namespaces"] = declaredNamespaces(agent.extensions).map((namespace) => ({
-			name: namespace.name,
-			description: namespace.description,
-			...(namespace.instructions === undefined ? {} : { instructions: namespace.instructions }),
-			tools: callable
-				.filter((tool) => toolNamespaces.get(tool.name)?.name === namespace.name)
-				.map((tool) => tool.name),
-		}));
 		const now = api.now();
 		const seed = crypto.getRandomValues(new Uint32Array(1))[0]!;
 		type Found =
@@ -422,7 +410,7 @@ class CodemodeCall {
 					seed,
 					...(timeout === undefined ? {} : { deadline: now + timeout }),
 					tools,
-					namespaces,
+					pendingNamespaces: pending,
 					globals,
 					maxOutputTokens: sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
 					store: copyJson(store.values as JsonValue) as Record<string, JsonValue>,
@@ -471,6 +459,7 @@ class CodemodeCall {
 				startedAt: this.start.startedAt,
 				seed: this.start.seed,
 				tools: this.start.tools.filter((tool) => tool.hidden !== true),
+				pendingNamespaces: this.start.pendingNamespaces,
 				globals: this.start.globals,
 				store: this.start.store,
 				signal: this.controller.signal,
@@ -849,14 +838,21 @@ class CodemodeCall {
 				throw new Error("The script has ended");
 			}
 		}
+		// A tool the script started without is a pending namespace's, which may still arrive.
+		const declared = this.start.tools.some((tool) => tool.name === call.name);
+		const namespace = declared ? undefined : pendingNamespaceOf(call.name, this.start.pendingNamespaces);
 		let result: NestedToolExecutionResult;
 		try {
-			result = await this.api.executeTool(call.name, args, this.context, { key: `c${call.id}` });
+			result = await this.api.executeTool(call.name, args, this.context, {
+				key: `c${call.id}`,
+				...(namespace === undefined ? {} : { namespace }),
+			});
 		} finally {
 			if (model) this.releaseModelSlot();
 		}
 		if (call.name === GENERATE_IMAGES_TOOL) this.generatedImages += countImages(result.structuredOutput);
-		const structured = this.start.tools.find((tool) => tool.name === call.name)?.structured === true;
+		// From the result: a pending namespace's tool was not declared when the script started.
+		const structured = result.structured === true;
 		// A structured tool's preview may be cut even though its value for scripts is complete.
 		if (!structured && result.diagnostics.length > 0 && !this.stopped) this.noteTruncation(call, result.diagnostics);
 		const outcome = outcomeOf(call.name, structured, result);
@@ -919,7 +915,12 @@ class CodemodeCall {
 		try {
 			// `undefined` stays undefined: the journal omits the value, and a replay resolves with undefined again.
 			const value = discovery
-				? this.discover(call)
+				? // Answered from the tools as they are now, and journaled like every global's answer.
+					discover(
+						discoveryCatalog(await this.api.agent(this.context)),
+						call.name as DiscoveryGlobal,
+						Array.isArray(call.args) ? call.args : [],
+					)
 				: catalog
 					? await catalogCall(call.name, call.args, this.api.models, this.context)
 					: await global!.execute(call.args, this.api, this.context);
@@ -940,55 +941,6 @@ class CodemodeCall {
 	private releaseModelSlot(): void {
 		this.modelCalls--;
 		this.modelWaiters.shift()?.();
-	}
-
-	/** `searchTools()`, `describeTool()`, `describeNamespace()`: answered from the start data. */
-	private discover(call: CodemodeHostCall): JsonValue | undefined {
-		const args = Array.isArray(call.args) ? call.args : [];
-		const { namespaces } = this.start;
-		const tools = this.start.tools.filter((tool) => tool.hidden !== true);
-		const namespaceOfTool = (name: string) => namespaces.find((namespace) => namespace.tools.includes(name));
-		const matchesNamespace = (namespace: Start["namespaces"][number], query: string) =>
-			namespace.name === query || toCodemodeIdentifier(namespace.name) === toCodemodeIdentifier(query);
-		if (call.name === "describeTool") {
-			const [name] = args;
-			if (typeof name !== "string") throw new Error("describeTool() expects a tool name");
-			return tools.find((tool) => tool.name === name || tool.jsName === name)?.description;
-		}
-		if (call.name === "describeNamespace") {
-			const [name] = args;
-			if (typeof name !== "string") throw new Error("describeNamespace() expects a namespace name");
-			const namespace = namespaces.find((candidate) => matchesNamespace(candidate, name));
-			if (namespace === undefined) return undefined;
-			return {
-				name: namespace.name,
-				...(namespace.description === undefined ? {} : { description: namespace.description }),
-				...(namespace.instructions === undefined ? {} : { instructions: namespace.instructions }),
-				tools: namespace.tools.map((tool) => toCodemodeIdentifier(tool)),
-			};
-		}
-		const [query, options] = args as [unknown, { limit?: unknown; namespace?: unknown } | undefined];
-		if (typeof query !== "string") throw new Error("searchTools() expects a query string");
-		const limit = options?.limit ?? DEFAULT_SEARCH_LIMIT;
-		if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) {
-			throw new Error("searchTools() limit must be a positive integer");
-		}
-		const namespace = options?.namespace;
-		if (namespace !== undefined && namespace !== null && typeof namespace !== "string") {
-			throw new Error("searchTools() namespace must be a string");
-		}
-		const documents = tools.flatMap((tool) => {
-			const own = namespaceOfTool(tool.name);
-			if (typeof namespace === "string" && (own === undefined || !matchesNamespace(own, namespace))) return [];
-			const namespaceText =
-				own === undefined ? "" : [own.name, own.description ?? "", own.instructions ?? ""].join(" ");
-			// `description` is the tool's sample: its description and declaration, with the parameters' names and descriptions.
-			return [{ name: tool.name, text: tool.description, namespaceText }];
-		});
-		return rankDocuments(query, documents, limit).map((name) => {
-			const tool = tools.find((candidate) => candidate.name === name)!;
-			return { name: tool.jsName, description: tool.description };
-		});
 	}
 
 	/**

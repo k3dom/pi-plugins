@@ -13,12 +13,14 @@ import {
 	constant,
 	type FacetHost,
 	type P4Principal,
+	PI_WORKSPACE,
 	untilAborted,
 	type Watchable,
 	withCancel,
 } from "@earendil-works/p4/v1";
 import { ServerRuntime, thingAs } from "@earendil-works/p4/v1/server";
-import { type ModelProviderInfo, ModelProviderModels, ModelProviderV1 } from "./contract.ts";
+import { type ModelProviderInfo, ModelProviderV1 } from "./contract.ts";
+import { ModelProviderModels } from "./own.ts";
 
 /** Serves `ModelProviderModels` on `host`. */
 export function serveModelProviderModels(host: FacetHost<P4Principal>): void {
@@ -33,7 +35,7 @@ export function serveModelProviderModels(host: FacetHost<P4Principal>): void {
 				const held = Promise.withResolvers<Watchable<ModelProviderInfo>>();
 				// The server sees every thing wherever it is linked: no workspace narrows its hold.
 				const root = runtime.value.host.root(async (ctx) => {
-					held.resolve((await asProvider({ workspace: "", thing: provider }, ctx)).info);
+					held.resolve((await asProvider({ workspace: PI_WORKSPACE, thing: provider }, ctx)).info);
 					await untilAborted(lifetime);
 				}, lifetime);
 				root.catch((error: unknown) => held.reject(error));

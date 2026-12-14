@@ -12,14 +12,17 @@ import { join, relative, sep } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
-import { BACKGROUND_CONTEXT as context, NotesKind } from "@earendil-works/p4/v1";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/p4/v1";
+import { makeThing, Things } from "@earendil-works/p4/v1/server";
 import { BROWSER_SKIP, SHOTS } from "@earendil-works/p4/v1/testing";
 import { transform } from "esbuild";
 import * as React from "react";
 import * as jsx from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BY, closeChecked, type HooksWorld, hooksWorld } from "../../things/test/hooks-world.ts";
-import { LOOKS, type Look } from "../../things/test/page-world.ts";
+import { closeChecked, type HooksWorld, hooksWorld } from "../../../test/hooks-world.ts";
+import { LOOKS, type Look } from "../../../test/page-tools.ts";
+import { BY } from "../../../test/things/kind-server.ts";
+import { NotesKind } from "../contract.ts";
 import { NotesStore } from "../store.ts";
 
 /** A module of this repository compiled to CommonJS and run with `modules` as what it imports (by specifier). */
@@ -35,7 +38,7 @@ async function load(path: string, modules: Record<string, unknown>): Promise<Rec
 	return module.exports;
 }
 
-/** A row's element as `NotesView` draws it: the memo component and its props. */
+/** A row's element as `NotesScreen` draws it: the memo component and its props. */
 type RowElement = { readonly props: Record<string, unknown> };
 
 it("a note added leaves every other row's props as they were, its callbacks included (Astra)", async () => {
@@ -45,8 +48,8 @@ it("a note added leaves every other row's props as they were, its callbacks incl
 		useMessages: () => ({ t: (key: string) => key }),
 		useWatch: (value: unknown) => value,
 		useAgentName: () => "an agent",
-		// `contract.web.ts` defines its component tokens when it loads; none is rendered here.
-		defineComponent: () => () => null,
+		// `contract.web.ts` declares its component tokens when it loads; none is rendered here.
+		plugin: () => ({ component: () => () => null }),
 	};
 	const modules: Record<string, unknown> = {
 		react: React,
@@ -54,21 +57,21 @@ it("a note added leaves every other row's props as they were, its callbacks incl
 		"@earendil-works/p4/v1": { hostLanguage: () => language, withTicks: (ref: unknown) => ref },
 		"@earendil-works/p4/v1/web": web,
 	};
-	modules["./texts.ts"] = await load("../../things/texts.ts", modules);
-	web.useAction = (await load("../../things/contract.web.ts", modules)).useAction;
-	const NotesView = (await load("../notes-view.tsx", modules)).NotesView as (props: unknown) => {
+	modules["./texts.ts"] = await load("../../../src/things/texts.ts", modules);
+	web.useAction = (await load("../../../src/things/contract.web.ts", modules)).useAction;
+	const NotesScreen = (await load("../notes-view.tsx", modules)).NotesScreen as (props: unknown) => {
 		props: { children: ({ type?: unknown; props: { children: RowElement[] } } | undefined)[] };
 	};
-	const note = { id: "a", text: "a", author: { kind: "server" }, at: 0 };
+	const note = { note: "a", text: "a", author: { kind: "server" }, writtenAt: 0 };
 	// A writer's reference (`withTicks` answers it for both ticks): its list, then the same list with one note added.
 	const ref = { list: { rows: [note], moreAfter: false } };
 	const seen: Record<string, unknown>[] = [];
 	function Page() {
 		const [turn, setTurn] = React.useState(0);
-		const list = NotesView({ ref }).props.children.find((child) => child?.type === "ul");
+		const list = NotesScreen({ ref }).props.children.find((child) => child?.type === "ul");
 		seen.push(list!.props.children[0]!.props);
 		if (turn === 0) {
-			ref.list = { ...ref.list, rows: [note, { ...note, id: "b" }] };
+			ref.list = { ...ref.list, rows: [note, { ...note, note: "b" }] };
 			setTurn(1);
 		}
 		return null;
@@ -97,7 +100,7 @@ async function countedCopy(): Promise<{ readonly dir: string; remove(): Promise<
 	const source = await readFile(view, "utf8");
 	const anchor = "\tconst [editing, setEditing] = useState<string | undefined>(undefined);\n";
 	if (source.split(anchor).length !== 2) throw new Error("notes rows: NoteRow's anchor is not in notes-view.tsx once");
-	const counter = "\t((globalThis as { noteRows?: string[] }).noteRows ??= []).push(note.id);\n";
+	const counter = "\t((globalThis as { noteRows?: string[] }).noteRows ??= []).push(note.note);\n";
 	await writeFile(view, source.replace(anchor, `${anchor}${counter}`));
 	return { dir, remove: () => rm(root, { recursive: true, force: true }) };
 }
@@ -126,8 +129,10 @@ describe("the notes page's rows, in a browser", { skip: BROWSER_SKIP }, () => {
 
 /** The case, on world `w`. */
 async function rows(w: HooksWorld, look: Look): Promise<void> {
-	const notebook = await w.store((s, ctx) =>
-		s.make({ kind: NotesKind.name, name: "Plans", workspace: w.team, input: {}, by: BY }, ctx),
+	const { thing: notebook } = await w.page.server.host.root(
+		async (ctx) =>
+			makeThing(await ctx.get(Things, {}), NotesKind, { name: "Plans", workspace: w.team, input: {}, by: BY }, ctx),
+		context,
 	);
 	const author = { kind: "person", person: w.anna } as const;
 	const ids = await w.page.server.host.root(async (ctx) => {

@@ -1,18 +1,12 @@
-// The sign-in flows on the server (`CredentialFlows`, generic by flow): one entry per flow, keyed by its name, each
-// with how it signs in and running it to a credential; the attempts (`credential-sign-ins.ts`) run any flow the same
-// way. This plugin contributes the model providers' flows: one per built-in kind, named as the kind, its methods from
+// The model providers' flows contributed to Auth: one per built-in kind, named as the kind, its methods from
 // the built-in list's labels (`kinds.ts`, pinned to pi-ai's `provider.auth`), running its pi-ai provider's own login
-// (OAuth, or an API key), the provider loaded when a sign-in starts. MCP and Radius sign-ins add theirs later.
+// (OAuth, or an API key), the provider loaded when a sign-in starts. Other plugins add theirs (the MCP server's).
 
-import type { Credential, FacetHost, JsonValue, P4Principal, Provider } from "@earendil-works/p4/v1";
-import { type CredentialFlow, CredentialFlows, type CredentialMethod, ModelProviderStore } from "./contract.server.ts";
+import type { Credential, JsonValue, Provider } from "@earendil-works/p4/v1";
+import type { FlowName } from "@earendil-works/p4/v1/auth";
+import type { CredentialFlow, CredentialMethod } from "@earendil-works/p4/v1/server/auth";
 import { messages } from "./messages.ts";
-import { firstByKey } from "./registries.ts";
-
-/** Serves `CredentialFlows` on `host`: every contribution's flows by name, the first by plugin name keeping one. */
-export function serveCredentialFlows(host: FacetHost<P4Principal>): void {
-	host.serve(CredentialFlows, { compose: firstByKey((flow: CredentialFlow) => flow.flow) });
-}
+import { ModelProviderStore } from "./own.server.ts";
 
 /** The labels of a provider's sign-in methods (pi-ai's texts): OAuth's, and its API key's when the key has a login. */
 export type SignInLabels = { readonly oauth?: string; readonly apiKey?: string };
@@ -21,7 +15,7 @@ export type SignInLabels = { readonly oauth?: string; readonly apiKey?: string }
  * The flow of model provider kind `flow` (its kind's name), signing in with the pi-ai provider `load` answers: by OAuth
  * when `labels` has it (first: a subscription, mostly), by an API key when it has the key's.
  */
-export function modelProviderFlow(flow: string, labels: SignInLabels, load: () => Promise<Provider>): CredentialFlow {
+export function modelProviderFlow(flow: FlowName, labels: SignInLabels, load: () => Promise<Provider>): CredentialFlow {
 	const methods: CredentialMethod[] = [
 		...(labels.oauth === undefined
 			? []
