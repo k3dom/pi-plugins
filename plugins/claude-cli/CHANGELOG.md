@@ -1,5 +1,11 @@
 # @pi-plugins/claude-cli
 
+## 0.4.5
+
+### Patch Changes
+
+- 505c2a5: Bundle Effect 4.2.1 instead of 4.2.0 and build against pi 1.10.0.
+
 ## 0.4.4
 
 ### Patch Changes

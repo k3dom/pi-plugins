@@ -1,6 +1,6 @@
 {
   "name": "@pi-plugins/webfetch",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "WebFetch tool extension for pi-agent.",
   "keywords": [
     "pi",

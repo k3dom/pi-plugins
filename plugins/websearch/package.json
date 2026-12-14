@@ -1,6 +1,6 @@
 {
   "name": "@pi-plugins/websearch",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "WebSearch tool extension for pi-agent.",
   "keywords": [
     "pi",

@@ -1,5 +1,11 @@
 # @pi-plugins/elapsed
 
+## 0.2.6
+
+### Patch Changes
+
+- 505c2a5: Bundle Effect 4.2.1 instead of 4.2.0 and build against pi 1.10.0.
+
 ## 0.2.5
 
 ### Patch Changes
