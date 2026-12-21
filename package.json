@@ -15,8 +15,8 @@
   "devDependencies": {
     "@changesets/cli": "3.2.0",
     "@pi-plugins/fmt": "workspace:*",
-    "oxfmt": "0.82.0",
-    "turbo": "2.11.14"
+    "oxfmt": "0.83.0",
+    "turbo": "2.11.17"
   },
-  "packageManager": "pnpm@12.29.0"
+  "packageManager": "pnpm@12.30.1"
 }
