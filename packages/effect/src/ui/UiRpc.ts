@@ -126,9 +126,10 @@ const kinds: { readonly [K in Kind]: null } = {
  * **Details**
  *
  * `kind` is the `HttpClientError` reason for HTTP failures, and the reason's
- * tag for socket, worker and protocol failures. `status` is present when an
- * HTTP failure has a response, and `code` when a socket closed with one. The
- * `message` getter derives the same text before and after serialization.
+ * tag for socket, worker and protocol failures. `status` is the HTTP status
+ * of a failed request or rejected WebSocket upgrade, when known, and `code`
+ * the close code of a closed socket. The `message` getter derives the same
+ * text before and after serialization.
  *
  * @stability experimental
  * @category errors
@@ -154,7 +155,11 @@ const toUiRpcError = (error: unknown) => {
       ?.status
     return new UiRpcError({ kind: reason.kind, status: Number.isInteger(status) ? status as number : undefined })
   }
-  return new UiRpcError({ kind: reason._tag, code: reason._tag === "SocketCloseError" ? reason.code : undefined })
+  return new UiRpcError({
+    kind: reason._tag,
+    status: reason._tag === "SocketOpenError" ? reason.status : undefined,
+    code: reason._tag === "SocketCloseError" ? reason.code : undefined
+  })
 }
 
 /**
@@ -325,7 +330,9 @@ type QueryArgs<R, Args extends Query.Service.NoServices | Schema.Struct.Fields> 
 
 type CommandIn<R, In> = [In] extends [never] ? Schema.Struct<ArgsFields<R>> : In
 
-interface StreamOptions<R, Args extends Query.Service.NoServices | Schema.Struct.Fields, CE> {
+interface StreamOptions<R, Args extends Query.Service.NoServices | Schema.Struct.Fields, CE>
+  extends Query.HostRefetchOptions
+{
   readonly args?: Args | undefined
   readonly request?: ((args: QueryArgs<R, Args>["Type"]) => Request<R>) | undefined
   readonly clientError?: CE | undefined
@@ -338,7 +345,7 @@ interface StreamOptions<R, Args extends Query.Service.NoServices | Schema.Struct
 interface QueryOptions<R, Args extends Query.Service.NoServices | Schema.Struct.Fields, CE extends Schema.Top>
   extends StreamOptions<R, Args, CE>
 {
-  readonly staleTime: Duration.Input
+  readonly staleTime: Query.StaleTime<QueryArgs<R, Args>["Type"], Success<R>, Error<R> | CE["Type"]>
   readonly refetchInterval?:
     | Query.RefetchInterval<QueryArgs<R, Args>["Type"], Success<R>, Error<R> | CE["Type"]>
     | undefined

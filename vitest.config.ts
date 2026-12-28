@@ -59,13 +59,14 @@ export const exclude = [
 ]
 
 // Each of these files needs its own module graph: the schema suites install
-// compilers into the global registry, which cannot be undone, and the
-// effect/ui/kit suites leave DOM state behind that breaks later kit files.
+// compilers into the global registry, LazyQuery.test.ts expects effect/ui/Query
+// unloaded at startup, and the effect/ui/kit suites leave DOM state behind.
 const effectIsolatedTests = [
   "test/schema/HMR.test.ts",
   "test/schema/SchemaAOTCompiler*.test.ts",
   "test/schema/SchemaCompiler*.test.ts",
   "test/schema/SchemaJITCompiler*.test.ts",
+  "test/ui/html/LazyQuery.test.ts",
   "test/ui/kit/**/*.test.ts"
 ]
 
@@ -93,8 +94,8 @@ export default defineConfig({
       reportsDirectory: "coverage",
       exclude
     },
-    // The shared cluster storage suite runs MSSQL alongside the other databases.
-    ...(mssqlIntegrationTestsDisabled ? { testNamePattern: /^(?!.*SqlMessageStorage > mssql > )/ } : {}),
+    // The shared cluster storage suites run MSSQL alongside the other databases.
+    ...(mssqlIntegrationTestsDisabled ? { testNamePattern: /^(?!.*Sql(?:Message|Runner)Storage > mssql > )/ } : {}),
     projects: [
       ...project("scripts", "scripts", true, { test: { include: ["**/*.test.ts"] } }),
       // Node reuses workers across effect test files, which skips re-importing
