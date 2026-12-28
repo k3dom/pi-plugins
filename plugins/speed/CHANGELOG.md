@@ -1,5 +1,11 @@
 # @pi-plugins/speed
 
+## 0.1.16
+
+### Patch Changes
+
+- 5fd84b6: Bundle Effect 4.2.2 instead of 4.2.1 and build against pi 1.12.0.
+
 ## 0.1.15
 
 ### Patch Changes

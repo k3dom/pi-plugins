@@ -1,5 +1,11 @@
 # @pi-plugins/subagent
 
+## 0.5.2
+
+### Patch Changes
+
+- 5fd84b6: Bundle Effect 4.2.2 instead of 4.2.1 and build against pi 1.12.0.
+
 ## 0.5.1
 
 ### Patch Changes
