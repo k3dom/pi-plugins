@@ -1,0 +1,969 @@
+# Tests, builds and checks the macOS app of Pi Roam (apps/roam-mac) for a commit, and on main signs it with Developer
+# ID, notarizes it and publishes it to its update channel on dl.earendil.com, which installed apps update from through
+# Sparkle; for the nightly and stable channels, the same build's pieces of the command-line install go to the same
+# channel of dl's `pi-roam` too (apps/roam/docs/install.md). apps/roam-mac/README.md ("CI", "Publishing an update")
+# says why it is built this way.
+#
+# A run builds the commit plan resolves: the dispatch's `ref` (a commit, a branch such as `stable`, a release tag),
+# else the run's own (main's head for the schedule); every job checks it out. The commit must hold this release setup
+# (apps/roam-mac/scripts/variant.sh), and to publish, main must hold it. The workflow that runs is this file of the ref
+# the run was started on, as dl takes a publish only from this file on main. The channel picks the app's variant
+# (apps/roam-mac/README.md, "Variants"): stable the public app (Pi Roam), nightly and test the dev app (Pi Roam Dev),
+# which a run that publishes nothing builds too.
+#
+# The jobs, each on a fresh runner (Mac jobs: macOS 27, `xcode-27`; the others: Ubuntu), and what each makes:
+#   plan            the commit, whether the run publishes it (scripts/channel.sh), to which channel, in which variant
+#   model-data      pi-ai's model data, fetched once for the run (artifact pi-roam-model-data)
+#   test-app        swift-format, PiKit's tests (scripts/test-pikit.sh), the app and its tests compiled
+#   test-scripts    the release scripts linted and tested (scripts/test-scripts.sh)
+#   build-daemons   every system's pi-env daemon (env-daemons.yml; artifacts pi-env-*)
+#   build-pi-roam   Pi Roam's pieces, tried as installed (artifact pi-roam-build.tar), on Linux x64 always: a piece's
+#                   bytes depend on the system that writes it
+#   build-app       the unsigned app, with the channel's feed and key in a run that publishes (artifact
+#                   <file name>-unsigned.zip)
+#   sign            the app and its DMG signed, notarized and stapled (artifact <file name>.dmg)
+#   verify          the DMG and its app as Gatekeeper sees them, the app's Pi run, the contents report (Pi-contents)
+#   verify-ad-hoc   in a run that publishes nothing: the app signed ad hoc, its Pi run, the DMG made
+#   publish-app     the channel's appcast and deltas, uploaded to dl
+#   publish-cli     the pieces and their manifest, uploaded to the same channel of dl's pi-roam (nightly and stable)
+#
+# Keys, in a run that publishes only, each in an environment that deploys from main only:
+#   sign            SIGNING_ENVIRONMENT, no reviewers       the certificate and the notary key, of both variants
+#   publish-app     the variant's (DEV_ENVIRONMENT, or      its Sparkle key, and GitHub's OIDC token for dl
+#                   PUBLIC_ENVIRONMENT with reviewers)
+#   publish-cli     the variant's                           GitHub's OIDC token for dl only
+# A stable run asks its reviewers once: both publishing jobs wait for verify, and one approval covers every job waiting
+# for the environment. dl's config (earendil-pkg's src/dl/config.ts) names this file and the variants' environments: a
+# rename goes there too. apps/roam-mac/scripts/release-keys.sh uploads the keys.
+#
+# A run of any other ref builds, tests and checks the app the same way, signed ad hoc: `gh workflow run
+# pi-roam-mac-release.yml --ref <branch or tag>`. Pull requests and pushes can be added as triggers (`pull_request` and
+# `push` with the paths apps/roam-mac/**, apps/roam/**, packages/**, package.json, package-lock.json and
+# env-daemons.yml): plan publishes only for main's schedule and dispatch.
+
+name: pi-roam-mac-release
+
+on:
+  # Paused (owner, 2026-12-10, ERNDL-1089): no nightly until the Mac app's CI is fully working and robust. To re-enable,
+  # restore the schedule: it publishes main's head as the nightly, unattended (the dev environment has no reviewers).
+  # schedule:
+  #   - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "The channel a run on main publishes to: stable (Pi Roam), nightly or test (Pi Roam Dev; test tries a publish first)"
+        required: true
+        type: choice
+        options: [nightly, test, stable]
+        default: nightly
+      ref:
+        description: "The commit to build (a commit, a branch, a tag), which main holds to publish and which has this release setup; empty: the run's own"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  # One run per ref and channel at a time (the channel names the dl app too), so a nightly and a dispatch never notarize
+  # the same commit twice. A running run is never cut off, as a signed one must not stop halfway; a waiting one gives way
+  # to a newer one of the same group (GitHub keeps one waiting run per group). A pull request checks its newest commit
+  # only.
+  group: pi-roam-mac-release-${{ github.ref }}-${{ inputs.channel || 'nightly' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Xcode 27.2 (27B52), the one the app is developed with, on the runner image `xcode-27` (actions/runner-images'
+  # xcode-27-arm64 image); xcrun and xcodebuild follow DEVELOPER_DIR. Every macOS job runs on macOS 27 only; a second
+  # runner on macOS 26.2, the deployment target, to run the tests on too is a follow-up (ERNDL-1746).
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  # The Apple team a release is signed by and verified against, and the kind of its certificate (ERNDL-1089):
+  # Earendil Works GmbH's (ERNDL-1611). The steps that need them set them as DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY,
+  # Xcode's names, which the scripts read (ERNDL-1326).
+  RELEASE_TEAM: 6R72WLY85S
+  RELEASE_IDENTITY: Developer ID Application
+  # dl.earendil.com, which holds each variant's app (ERNDL-1608): each of its channels is a folder of it, its feed
+  # <channel>/appcast.xml, its files <channel>/files/, and the channel itself answers its current build as JSON.
+  DL: https://dl.earendil.com
+  # The command-line install's app on dl.earendil.com: the channels nightly and stable, each with its feed
+  # <channel>/manifest.json and its files <channel>/files/ (apps/roam/docs/install.md).
+  DL_ROAM: https://dl.earendil.com/pi-roam
+  # sign's environment.
+  SIGNING_ENVIRONMENT: pi-roam-mac-signing
+  # Each variant's app on dl (also its Sparkle key's keychain account), its publishing jobs' environment, and its
+  # Sparkle public key, which its apps trust (ERNDL-1383). A placeholder key fails plan for a run that would publish; a
+  # new key rotates in with one build that carries it, still signed with the old one.
+  DEV_DL_APP: pi-roam-mac-dev
+  DEV_ENVIRONMENT: pi-roam-mac-dev-release
+  DEV_SPARKLE_PUBLIC_KEY: /rnLd1LHVu9oVlTPhqJVh6JFGEqmXDrceoiU2ZpAA6Y=
+  PUBLIC_DL_APP: pi-roam-mac
+  PUBLIC_ENVIRONMENT: pi-roam-mac-release
+  PUBLIC_SPARKLE_PUBLIC_KEY: zvLSCXSJ4eJdULUcNTgW4Yu4OLdNp2mKgRJQ3OdJJZY=
+
+defaults:
+  run:
+    shell: bash
+    working-directory: apps/roam-mac
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    # ci.yml takes about 10 minutes; its result is waited for up to 45.
+    timeout-minutes: 50
+    permissions:
+      actions: read # ci.yml's runs of the commit
+      contents: read # the commit, the scripts, and the comparison with the channel's commit
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      channel: ${{ steps.plan.outputs.channel }}
+      variant: ${{ steps.plan.outputs.variant }}
+      app: ${{ steps.plan.outputs.app }}
+      file: ${{ steps.plan.outputs.file }}
+      dl-app: ${{ steps.plan.outputs.dl-app }}
+      environment: ${{ steps.plan.outputs.environment }}
+      signing-environment: ${{ steps.plan.outputs.signing-environment }}
+      channel-url: ${{ steps.plan.outputs.channel-url }}
+      feed: ${{ steps.plan.outputs.feed }}
+      public-key: ${{ steps.plan.outputs.public-key }}
+    steps:
+      - name: Resolve the commit
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          if [ -z "$INPUT_REF" ]; then
+            sha="$GITHUB_SHA"
+          else
+            [[ "$INPUT_REF" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$INPUT_REF" != *..* ]] ||
+              { echo "::error::No ref: $INPUT_REF"; exit 1; }
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$INPUT_REF" --jq .sha)" ||
+              { echo "::error::No commit of $INPUT_REF"; exit 1; }
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a commit SHA from GitHub: $sha"; exit 1; }
+          echo "::notice::Building $sha${INPUT_REF:+ ($INPUT_REF)}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+          sparse-checkout: |
+            apps/roam-mac/scripts
+            apps/roam-mac/Config
+          persist-credentials: false
+
+      # The variant follows the channel; a run that publishes nothing builds the dev app. A commit publishes only once
+      # main holds it and ci.yml passed for it; a variant's placeholder key fails a run that would publish it, before
+      # anything is waited for or built.
+      - name: Decide whether this run publishes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          # A commit from before the variants has none of this release setup to build with.
+          [ -f apps/roam-mac/scripts/variant.sh ] || {
+            echo "::error::$SHA has no apps/roam-mac/scripts/variant.sh: build a commit that has this release setup"
+            exit 1
+          }
+          channel="${INPUT_CHANNEL:-nightly}"
+          case "$channel" in
+            nightly | test) variant=dev ;;
+            stable) variant=public ;;
+            *) echo "::error::No channel $channel"; exit 1 ;;
+          esac
+          prefix="$(tr '[:lower:]' '[:upper:]' <<<"$variant")"
+          name="${prefix}_DL_APP" && dl_app="${!name}"
+          name="${prefix}_ENVIRONMENT" && environment="${!name}"
+          name="${prefix}_SPARKLE_PUBLIC_KEY" && public_key="${!name}"
+          channel_url="$DL/$dl_app/$channel"
+          why=""
+          if [ "$GITHUB_REF" != refs/heads/main ] || ! [[ "$EVENT" =~ ^(schedule|workflow_dispatch)$ ]]; then
+            why="only main's schedule and dispatch publish, not $GITHUB_REF's $EVENT"
+          else
+            [[ "$public_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] ||
+              { echo "::error::No Sparkle key of $variant yet: ${prefix}_SPARKLE_PUBLIC_KEY is $public_key"; exit 1; }
+            # main as the branch, read once: in compare, a tag named `main` would win over a bare `main`. Only a commit
+            # main holds publishes, on every channel (a `stable` branch or a tag of a commit on main among them).
+            main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a commit SHA for main from GitHub: $main"; exit 1; }
+            on_main="$(gh api "repos/$GITHUB_REPOSITORY/compare/$main...$SHA" --jq .status)"
+            case "$on_main" in
+              identical | behind) ;;
+              ahead | diverged) echo "::error::Main ($main) does not hold $SHA ($on_main): only main's commits publish"; exit 1 ;;
+              *) echo "::error::GitHub compares $SHA with main ($main) as ${on_main:-nothing}"; exit 1 ;;
+            esac
+            # ci.yml runs on pushes to main and to release tags: a commit of either may publish, once one of its runs
+            # passed. A dispatch right after a push may come before ci.yml's run exists: none is waited for 3 minutes.
+            runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&per_page=100"
+            deadline=$((SECONDS + 45 * 60))
+            none_deadline=$((SECONDS + 3 * 60))
+            while true; do
+              ci="$(gh api "$runs" --jq '[.workflow_runs[] | "\(.status) \(.conclusion)"]
+                | if any(. == "completed success") then "passed"
+                  elif length == 0 then "none"
+                  elif all(startswith("completed ")) then "failed \(.[0] | ltrimstr("completed "))"
+                  else "running" end')"
+              case "$ci" in
+                passed) break ;;
+                none)
+                  if [ "$SECONDS" -ge "$none_deadline" ]; then
+                    # The schedule publishes nothing that night; a person's dispatch is told why it can't.
+                    [ "$EVENT" = schedule ] && { why="ci.yml has no run for $SHA"; break; }
+                    echo "::error::ci.yml has no run for $SHA: it runs on pushes to main and to tags v*.*.*, and" \
+                      "only a commit it checked publishes"
+                    exit 1
+                  fi
+                  ;;
+                failed\ *)
+                  why="ci.yml did not pass for $SHA (${ci#failed })"
+                  break
+                  ;;
+              esac
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                why="ci.yml has no result for $SHA after 45 minutes"
+                break
+              fi
+              sleep 30
+            done
+            if [ -z "$why" ]; then
+              state="$(apps/roam-mac/scripts/channel.sh "$channel_url" "$SHA")"
+              # A re-run of a run that published already: a person looks first.
+              [[ "$state" != published\ * ]] || { echo "::error::$state: check the channel by hand"; exit 1; }
+              [[ "$state" == newer\ * ]] || why="$SHA is not newer than $channel's build: $state"
+            fi
+          fi
+          if [ -z "$why" ]; then
+            echo "::notice::Signing and publishing $SHA to $dl_app's $channel"
+            {
+              echo "build=true"
+              echo "publish=true"
+              echo "dl-app=$dl_app"
+              echo "environment=$environment"
+              echo "signing-environment=$SIGNING_ENVIRONMENT"
+              echo "channel-url=$channel_url"
+              echo "feed=$channel_url/appcast.xml"
+              echo "public-key=$public_key"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Publishing nothing: $why"
+            variant=dev
+            build=true
+            if [ "$EVENT" = schedule ]; then build=false; fi
+            { echo "build=$build"; echo "publish=false"; } >> "$GITHUB_OUTPUT"
+          fi
+          source apps/roam-mac/scripts/variant.sh
+          PI_VARIANT="$variant" load_variant
+          {
+            echo "channel=$channel"
+            echo "variant=$variant"
+            echo "app=$app_name"
+            echo "file=$file_name"
+          } >> "$GITHUB_OUTPUT"
+
+  model-data:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          sparse-checkout: |
+            packages/ai
+            apps/roam-mac/scripts/pins
+          persist-credentials: false
+
+      - name: Read the payload's Node version
+        id: node
+        run: |
+          source apps/roam-mac/scripts/pins/pins.env
+          echo "version=${NODE_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          package-manager-cache: false
+
+      # catalog/generate.ts runs on Node alone, so nothing is installed. A refusal upstream is mostly a rate limit of
+      # the moment: tried 3 times, 30 s and then 90 s apart. A failed try leaves the data as it was (generate.ts stages
+      # it and swaps it in whole).
+      - name: Fetch the model data
+        run: |
+          for wait in 30 90; do npm run hydrate:model-data && exit 0; sleep "$wait"; done
+          npm run hydrate:model-data
+
+      # The folder's files at its root, so a job downloads them to the same folder. The manifest is a hidden file,
+      # which upload-artifact leaves out unless told. Kept 3 days: a job re-run later takes this run's data.
+      # Overwritten when this job runs again (a re-run of all jobs), as an artifact's name is taken once per run
+      # otherwise; this job alone uploads it, and every job that takes it needs this one, so they all run again after
+      # it.
+      - name: Upload the model data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pi-roam-model-data
+          path: packages/ai/src/providers/data/
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 3
+          if-no-files-found: error
+
+  test-app:
+    needs: [plan, model-data]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Read the payload's Node version
+        id: node
+        run: |
+          source scripts/pins/pins.env
+          echo "version=${NODE_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          package-manager-cache: false
+
+      # The run's model data, which pi-ai's build needs (model-data).
+      - name: Download the model data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pi-roam-model-data
+          path: packages/ai/src/providers/data
+
+      # PiKit's tests start the checkout's real Pi Roam from source on the payload's Node (`PI_ROAM_NODE`).
+      - name: Install and build the checkout
+        working-directory: .
+        run: |
+          npm ci --ignore-scripts
+          npm run build:offline
+
+      # `swift test` alone can exit 0 with tests left unrun; the script fails unless Swift Testing reported a passed
+      # run.
+      - name: PiKit's tests
+        run: PI_ROAM_NODE="$(command -v node)" ./scripts/test-pikit.sh
+
+      # The app, its UI tests and the packaged app's tests (every test plan of the scheme), compiled as the scheme's
+      # Test action builds them (Debug), without running them: they take the screen, and each UI test class starts its
+      # own Pi Roam (UITests/Support/PiRoam.swift).
+      - name: Build the app and its tests
+        run: |
+          xcodebuild build-for-testing -quiet -scheme Pi -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO \
+            -destination 'platform=macOS,arch=arm64'
+
+  test-scripts:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      # The scripts as .shellcheckrc and .editorconfig say. Neither tool is on the runner image: the releases pinned
+      # here, each checked by its sha256, which is GitHub's digest of the release asset (`gh api
+      # repos/koalaman/shellcheck/releases/tags/v<version>`, and `repos/mvdan/sh/…` for shfmt: the asset's `digest`).
+      - name: Lint the scripts
+        env:
+          SHELLCHECK_VERSION: 0.12.0
+          SHELLCHECK_SHA256: 4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a
+          SHFMT_VERSION: 3.15.0
+          SHFMT_SHA256: f47c095e05b61181986ae2043ff5025b6b7232ac194a75f519ab3f8e364653a9
+        run: |
+          bin="$RUNNER_TEMP/lint-bin"
+          mkdir -p "$bin"
+          shellcheck="shellcheck-v$SHELLCHECK_VERSION.darwin.aarch64.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$shellcheck" \
+            "https://github.com/koalaman/shellcheck/releases/download/v$SHELLCHECK_VERSION/$shellcheck"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$shellcheck" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$shellcheck" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/shellcheck-v$SHELLCHECK_VERSION/shellcheck" "$bin/shellcheck"
+          curl -fsSL --retry 3 -o "$bin/shfmt" \
+            "https://github.com/mvdan/sh/releases/download/v$SHFMT_VERSION/shfmt_v${SHFMT_VERSION}_darwin_arm64"
+          echo "$SHFMT_SHA256  $bin/shfmt" | shasum -a 256 -c -
+          chmod +x "$bin/shfmt"
+          "$bin/shellcheck" scripts/*.sh scripts/test/*.sh
+          "$bin/shfmt" -d scripts
+
+      - name: The release scripts' tests
+        run: ./scripts/test-scripts.sh
+
+  build-daemons:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/env-daemons.yml # zizmor: ignore[self-repository]
+    with:
+      ref: ${{ needs.plan.outputs.sha }}
+      stamp: true
+    permissions:
+      contents: read
+
+  build-pi-roam:
+    needs: [plan, model-data, build-daemons]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      # The pieces' Node also runs the scripts: the archives are written by its zlib.
+      - name: Read the pinned Node version
+        id: node
+        run: |
+          source apps/roam-mac/scripts/pins/pins.env
+          echo "version=${NODE_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          package-manager-cache: false
+
+      - name: Install the checkout
+        run: npm ci --ignore-scripts
+
+      # The run's model data, which the build of pi-ai (`build:offline`) and the release test need (model-data).
+      - name: Download the model data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pi-roam-model-data
+          path: packages/ai/src/providers/data
+
+      # The pi-env pieces are made of the commit's daemons, and release:roam:local refuses to build without every one in
+      # packages/env/bin (the Pi Roam piece leaves them out). Artifacts lose the files' modes.
+      - name: Download pi-env's daemons
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pi-env-*
+          path: packages/env/bin
+
+      - name: Make the daemons executable
+        run: chmod -R 755 packages/env/bin
+
+      # dl takes a manifest only with the publish's commit as its `sha`: a checkout the install changed would say
+      # `-dirty`.
+      - name: Build the pieces
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          npm run pieces:roam:local -- --out "$RUNNER_TEMP/pieces"
+          built="$(jq -r .sha "$RUNNER_TEMP/pieces/manifest.json")"
+          [ "$built" = "$SHA" ] || { echo "::error::The manifest names $built, not $SHA"; exit 1; }
+          # The daemons are this build's: their version names it (env-daemons.yml's `stamp`).
+          want="$(jq -r .version packages/env/package.json)-build.$(jq -r .build "$RUNNER_TEMP/pieces/manifest.json")"
+          got="$(jq -r .piEnv "$RUNNER_TEMP/pieces/manifest.json")"
+          [ "$got" = "$want" ] || { echo "::error::The daemons are pi-env $got, not $want"; exit 1; }
+
+      # This runner's pieces installed as the installer lays them out, Pi Roam run through its launcher (start, apply, a
+      # session's worker, stop; none of its processes has PI_ROAM_PI_ENV_DAEMONS or ESBUILD_BINARY_PATH), then Pi
+      # Roam's release test against the build, on its Node. On Linux every case runs but the nested install's and
+      # `pi-roam plugin new --release`'s (the build has no package.json to install again, nor a local release's tarballs to
+      # scaffold against).
+      - name: Try the pieces as installed
+        run: npm run pieces:roam:trial -- --pieces "$RUNNER_TEMP/pieces" --out "$RUNNER_TEMP/trial"
+
+      # With this runner's GNU tar: a tar the takers would refuse fails its maker.
+      - name: Pack the pieces
+        id: pack
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          tar -cf "$RUNNER_TEMP/out/pi-roam-build.tar" -C "$RUNNER_TEMP/pieces" manifest.json files
+          sha256="$(sha256sum "$RUNNER_TEMP/out/pi-roam-build.tar" | cut -c1-64)"
+          apps/roam-mac/scripts/unpack-build.sh "$RUNNER_TEMP/out/pi-roam-build.tar" "$sha256" "$RUNNER_TEMP/unpacked"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Pi Roam's pieces"
+            echo
+            echo "| Piece | Bytes |"
+            echo "| --- | --- |"
+            jq -r '[.pieces["pi-roam"]] + [.pieces.node[]] + [.pieces.piEnv[]] | .[]
+              | "| \(.file) | \(.size) |"' \
+              "$RUNNER_TEMP/pieces/manifest.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # `archive: false` names the artifact after the file.
+      - name: Upload the pieces
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/out/pi-roam-build.tar
+          archive: false
+          retention-days: ${{ needs.plan.outputs.publish == 'true' && 30 || 7 }}
+          if-no-files-found: error
+
+  build-app:
+    needs: [plan, build-pi-roam]
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PI_VARIANT: ${{ needs.plan.outputs.variant }}
+      APP: ${{ needs.plan.outputs.app }}
+      FILE: ${{ needs.plan.outputs.file }}
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download Pi Roam's build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pi-roam-build.tar
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      - name: Build the payload
+        env:
+          SHA256: ${{ needs.build-pi-roam.outputs.sha256 }}
+        run: |
+          ./scripts/unpack-build.sh "$RUNNER_TEMP/in/pi-roam-build.tar" "$SHA256" "$RUNNER_TEMP/pi-roam-build"
+          ./scripts/payload.sh "$RUNNER_TEMP/pi-roam-build"
+
+      - name: Build the app, unsigned
+        env:
+          PI_FEED_URL: ${{ needs.plan.outputs.feed }}
+          PI_SPARKLE_PUBLIC_KEY: ${{ needs.plan.outputs.public-key }}
+        run: ./scripts/build-app.sh
+
+      - name: Pack the app
+        id: pack
+        run: |
+          sha256="$(./scripts/app-zip.sh pack "build/$APP" "$RUNNER_TEMP/out/$FILE-unsigned.zip")"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      # `archive: false` names the artifact after the file.
+      - name: Upload the app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/out/${{ needs.plan.outputs.file }}-unsigned.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+  sign:
+    needs: [plan, test-app, test-scripts, build-app]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: xcode-27
+    # Its name through plan: a job's `environment` cannot read the workflow's `env`. No deployment record: a signed build
+    # stays a run artifact until it is published; the environment's secrets and branch policy apply all the same.
+    environment:
+      name: ${{ needs.plan.outputs.signing-environment }}
+      deployment: false
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      PI_VARIANT: ${{ needs.plan.outputs.variant }}
+      APP: ${{ needs.plan.outputs.app }}
+      FILE: ${{ needs.plan.outputs.file }}
+      # 18 minutes per submission, so both (the app's, the DMG's) fit the job's 45; Apple: most finish within 15.
+      NOTARIZE_WAIT_SECONDS: 1080
+    outputs:
+      dmg-sha256: ${{ steps.dmg.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.file }}-unsigned.zip
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      - name: Unpack the app
+        env:
+          SHA256: ${{ needs.build-app.outputs.sha256 }}
+        run: ./scripts/app-zip.sh unpack "$RUNNER_TEMP/in/$FILE-unsigned.zip" "$SHA256" "$RUNNER_TEMP/app"
+
+      - name: Create the signing keychain
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: ./scripts/keychain.sh create "$RUNNER_TEMP/signing.keychain-db"
+
+      - name: Sign the app
+        env:
+          DEVELOPMENT_TEAM: ${{ env.RELEASE_TEAM }}
+          CODE_SIGN_IDENTITY: ${{ env.RELEASE_IDENTITY }}
+          PI_FEED_URL: ${{ needs.plan.outputs.feed }}
+          PI_SPARKLE_PUBLIC_KEY: ${{ needs.plan.outputs.public-key }}
+        run: |
+          ./scripts/sign-app.sh "$RUNNER_TEMP/app/$APP"
+          ./scripts/app-zip.sh pack "$RUNNER_TEMP/app/$APP" "$RUNNER_TEMP/$FILE-signed.zip"
+
+      # The certificate is there only while something is signed, not through the notary service's waits.
+      - name: Delete the signing keychain
+        if: always()
+        run: ./scripts/keychain.sh delete "$RUNNER_TEMP/signing.keychain-db"
+
+      # The signed app's zip is the submission; the app it was made of gets the ticket.
+      - name: Notarize the app
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: ./scripts/notarize.sh submit "$RUNNER_TEMP/$FILE-signed.zip"
+
+      - name: Staple the app
+        run: ./scripts/notarize.sh staple "$RUNNER_TEMP/app/$APP"
+
+      - name: Create the signing keychain again
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: ./scripts/keychain.sh create "$RUNNER_TEMP/dmg.keychain-db"
+
+      # The DMG holds the stapled app, so a copy dragged out of it opens offline (ERNDL-1384).
+      - name: Make and sign the DMG
+        env:
+          DEVELOPMENT_TEAM: ${{ env.RELEASE_TEAM }}
+          CODE_SIGN_IDENTITY: ${{ env.RELEASE_IDENTITY }}
+        run: |
+          ./scripts/dmg.sh "$RUNNER_TEMP/app/$APP"
+          mkdir -p "$RUNNER_TEMP/out"
+          mv "build/dist/$FILE.dmg" "$RUNNER_TEMP/out/$FILE.dmg"
+
+      - name: Delete the signing keychain again
+        if: always()
+        run: ./scripts/keychain.sh delete "$RUNNER_TEMP/dmg.keychain-db"
+
+      - name: Notarize the DMG
+        env:
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: ./scripts/notarize.sh submit "$RUNNER_TEMP/out/$FILE.dmg"
+
+      - name: Staple the DMG
+        id: dmg
+        run: |
+          ./scripts/notarize.sh staple "$RUNNER_TEMP/out/$FILE.dmg"
+          sha256="$(shasum -a 256 "$RUNNER_TEMP/out/$FILE.dmg" | cut -c1-64)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/out/${{ needs.plan.outputs.file }}.dmg
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+
+  verify:
+    needs: [plan, sign]
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # the contents report of the run that published the channel's build
+    env:
+      PI_VARIANT: ${{ needs.plan.outputs.variant }}
+      APP: ${{ needs.plan.outputs.app }}
+      FILE: ${{ needs.plan.outputs.file }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download the DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.file }}.dmg
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      # The DMG as sign made it, then what it holds as Gatekeeper sees it; the app copied out of it is what the steps
+      # below run and report.
+      - name: Check the DMG as Gatekeeper does
+        env:
+          DMG_SHA256: ${{ needs.sign.outputs.dmg-sha256 }}
+          DEVELOPMENT_TEAM: ${{ env.RELEASE_TEAM }}
+        run: |
+          echo "$DMG_SHA256  $RUNNER_TEMP/in/$FILE.dmg" | shasum -a 256 -c -
+          ./scripts/verify-release.sh "$RUNNER_TEMP/in/$FILE.dmg" "$RUNNER_TEMP/app"
+
+      - name: Read the payload's Node version
+        id: node
+        run: |
+          source scripts/pins/pins.env
+          echo "version=${NODE_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          package-manager-cache: false
+
+      # The smoke test asks the app's Pi with the checkout's socket client, run from source on the app's Node: its
+      # workspace imports need the install, not a build.
+      - name: Install the checkout
+        working-directory: .
+        run: npm ci --ignore-scripts
+
+      - name: Run the app's Pi
+        run: ./scripts/smoke-app.sh "$RUNNER_TEMP/app/$APP"
+
+      # Kept 90 days: the next build's diff reads the report of the run that published the channel's build.
+      - name: Report the contents
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL_URL: ${{ needs.plan.outputs.channel-url }}
+        run: |
+          ./scripts/contents.sh "$RUNNER_TEMP/app/$APP" "$RUNNER_TEMP/in/$FILE.dmg" "$CHANNEL_URL" "$RUNNER_TEMP/contents"
+
+      - name: Upload the contents report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Pi-contents
+          path: ${{ runner.temp }}/contents
+          retention-days: 90
+          if-no-files-found: error
+
+  verify-ad-hoc:
+    needs: [plan, build-app]
+    if: needs.plan.outputs.publish != 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PI_VARIANT: ${{ needs.plan.outputs.variant }}
+      APP: ${{ needs.plan.outputs.app }}
+      FILE: ${{ needs.plan.outputs.file }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.file }}-unsigned.zip
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      - name: Unpack the app
+        env:
+          SHA256: ${{ needs.build-app.outputs.sha256 }}
+        run: ./scripts/app-zip.sh unpack "$RUNNER_TEMP/in/$FILE-unsigned.zip" "$SHA256" "$RUNNER_TEMP/app"
+
+      - name: Sign the app ad hoc
+        run: ./scripts/sign-app.sh "$RUNNER_TEMP/app/$APP"
+
+      - name: Read the payload's Node version
+        id: node
+        run: |
+          source scripts/pins/pins.env
+          echo "version=${NODE_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          package-manager-cache: false
+
+      # As in verify: the checkout's socket client needs the install.
+      - name: Install the checkout
+        working-directory: .
+        run: npm ci --ignore-scripts
+
+      - name: Run the app's Pi
+        run: ./scripts/smoke-app.sh "$RUNNER_TEMP/app/$APP"
+
+      - name: Make the DMG
+        run: ./scripts/dmg.sh "$RUNNER_TEMP/app/$APP"
+
+  publish-app:
+    needs: [plan, sign, verify]
+    runs-on: xcode-27
+    environment: ${{ needs.plan.outputs.environment }}
+    # One publish per dl app and channel at a time, never cut off: dl's guarantees assume it.
+    concurrency:
+      group: dl-${{ needs.plan.outputs.dl-app }}-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    timeout-minutes: 45
+    permissions:
+      contents: read # the scripts, and the comparison with the channel's commit
+      id-token: write # dl's upload token, per request
+    env:
+      PI_VARIANT: ${{ needs.plan.outputs.variant }}
+      FILE: ${{ needs.plan.outputs.file }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      # plan's answer is from before this job held the channel's lock: another run may have published since (this one
+      # then publishes nothing), or this is a re-run of this run after it published: that fails, for a person to look
+      # at the channel. The channel's version (or none) is the state appcast.sh requires its feed to be in.
+      - name: Check the channel again
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL_URL: ${{ needs.plan.outputs.channel-url }}
+        run: |
+          state="$(./scripts/channel.sh "$CHANNEL_URL" "$SHA")"
+          case "$state" in
+            newer\ *)
+              current="${state#newer }"
+              { echo "publish=true"; echo "current=${current%%:*}"; } >> "$GITHUB_OUTPUT"
+              ;;
+            published\ *) echo "::error::$state: check the channel by hand" && exit 1 ;;
+            *) echo "::notice::Not published: $state" && echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Download the DMG
+        if: steps.channel.outputs.publish == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.file }}.dmg
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      - name: Check the DMG
+        if: steps.channel.outputs.publish == 'true'
+        env:
+          DMG_SHA256: ${{ needs.sign.outputs.dmg-sha256 }}
+        run: echo "$DMG_SHA256  $RUNNER_TEMP/in/$FILE.dmg" | shasum -a 256 -c -
+
+      - name: Get Sparkle's tools
+        if: steps.channel.outputs.publish == 'true'
+        run: ./scripts/sparkle-tools.sh "$RUNNER_TEMP/sparkle"
+
+      - name: Make the appcast and the deltas
+        if: steps.channel.outputs.publish == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          FEED: ${{ needs.plan.outputs.feed }}
+          CURRENT: ${{ steps.channel.outputs.current }}
+        run: |
+          ./scripts/appcast.sh "$RUNNER_TEMP/sparkle/bin" "$RUNNER_TEMP/in/$FILE.dmg" "$FEED" "$CURRENT" \
+            "$RUNNER_TEMP/appcast"
+          unset SPARKLE_PRIVATE_KEY
+          cat "$RUNNER_TEMP/appcast/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish
+        if: steps.channel.outputs.publish == 'true'
+        env:
+          FEED: ${{ needs.plan.outputs.feed }}
+        run: ./scripts/publish-app.sh "$RUNNER_TEMP/appcast" "$FEED" "$SHA"
+
+  publish-cli:
+    # verify only so that it waits for approval together with publish-app, until the command line has its own workflow.
+    needs: [plan, test-app, test-scripts, build-pi-roam, verify]
+    # dl's pi-roam has no test channel: a test run tries the app's publish only.
+    if: >-
+      needs.plan.outputs.publish == 'true' &&
+      (needs.plan.outputs.channel == 'nightly' || needs.plan.outputs.channel == 'stable')
+    runs-on: ubuntu-latest
+    # dl takes each pi-roam channel only from its variant's environment.
+    environment: ${{ needs.plan.outputs.environment }}
+    # As publish-app's.
+    concurrency:
+      group: dl-pi-roam-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    timeout-minutes: 20
+    permissions:
+      contents: read # the scripts, and the comparison with the channel's commit
+      id-token: write # dl's upload token, per request
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          sparse-checkout: apps/roam-mac/scripts
+          persist-credentials: false
+
+      # plan asked the app's channel, not pi-roam's, and before this job held pi-roam's lock: another run may have
+      # published since (this one then publishes nothing), or this is a re-run of this run after it published, which
+      # fails, for a person to look at the channel.
+      - name: Check the channel
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state="$(./scripts/channel.sh "$DL_ROAM/$CHANNEL" "$SHA")"
+          case "$state" in
+            newer\ *) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            published\ *) echo "::error::$state: check the channel by hand" && exit 1 ;;
+            *) echo "::notice::Not published: $state" && echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Download the pieces
+        if: steps.channel.outputs.publish == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pi-roam-build.tar
+          path: ${{ runner.temp }}/in
+          skip-decompress: true
+
+      # Its sha256 first, then its entries, so nothing unpacks elsewhere (scripts/unpack-build.sh). publish-cli.sh
+      # checks each piece against the manifest before it uploads anything.
+      - name: Check and unpack the pieces
+        if: steps.channel.outputs.publish == 'true'
+        env:
+          SHA256: ${{ needs.build-pi-roam.outputs.sha256 }}
+        run: ./scripts/unpack-build.sh "$RUNNER_TEMP/in/pi-roam-build.tar" "$SHA256" "$RUNNER_TEMP/pieces"
+
+      - name: Publish
+        if: steps.channel.outputs.publish == 'true'
+        run: ./scripts/publish-cli.sh "$RUNNER_TEMP/pieces" "$DL_ROAM/$CHANNEL/manifest.json" "$SHA"

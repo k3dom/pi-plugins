@@ -1,7 +1,7 @@
 # pi-env agent
 
 `pi-env agent` keeps a machine permanently reachable for its owner through Radius, without SSH: the same binary as
-`pi-env serve`, run as a user service, connected outbound to the owner's Radius relay. Through it the owner's Pi (p2)
+`pi-env serve`, run as a user service, connected outbound to the owner's Radius relay. Through it the owner's Pi
 runs pi-env sessions on the machine, exactly as over SSH ([protocol.md](protocol.md)), and the machine's local HTTP
 services are reachable as port forwards. In Radius such a machine is a server row of kind `env`.
 
@@ -9,37 +9,66 @@ services are reachable as port forwards. In Radius such a machine is a server ro
 
 ```text
 pi-env install [--gateway URL] [--code CODE | --code-stdin] [--name NAME] [--state DIR] [--no-service]
-               [--service-name NAME]
+               [--service-name NAME] [--managed-by NAME] [--force]
 pi-env enroll [--gateway URL] [--code CODE | --code-stdin] [--name NAME] [--state DIR]
 pi-env agent [--state DIR]
 pi-env status [--state DIR]
-pi-env uninstall [--state DIR] [--keep-state]
+pi-env uninstall [--state DIR] [--keep-state] [--keep-registration] [--force]
 pi-env paths [--state DIR] [--json]
 ```
+
+`pi-env` without a command, and a command with an unknown option, print these lines (stderr, exit code 2): an
+installer learns from them whether this pi-env has an option (`--managed-by`, `--keep-registration`), whatever its
+version.
 
 `--state DIR` keeps every file of the agent in that one directory; without it they go to the platform's directories,
 or stay in `~/.pi/env` on a machine enrolled there ("Files" below).
 
 - `install` enrolls (below), copies the running binary to `<data>/bin/pi-env` (through a new file, so a running
   agent's binary is never written over), installs and starts the user service, and prints as its last stdout line
-  `{"server_id", "organization_id", "public_origin", "service", "notes", "linger"}`: `service` is one of
-  `systemd-user`, `launchd`, `schtasks`, `termux`, `none`; `notes` are what the owner should know (how to start the
-  agent without a service, lingering that failed, an agent that was stopped and not started again), also printed to
-  stderr; `linger` is whether systemd lingering is on (`null` without systemd). `--no-service` skips the service
-  (`service: "none"`); `--service-name` names the service (default `dev.pi.env` for launchd, `pi-env` elsewhere), for
-  several agents on one machine and for tests. `install` first stops the service and any agent running with this state
-  (and waits for it to exit), so the agent cannot write its old grant over a new one; then it enrolls, replaces the
-  binary and starts the service again. With `--no-service` a stopped agent stays stopped (a note says so). If the
-  enrollment fails, the previous service is started again.
+  `{"server_id", "organization_id", "public_origin", "service", "notes", "linger", "changed", "binary"}`: `service` is
+  one of `systemd-user`, `launchd`, `schtasks`, `termux`, `none`; `notes` are what the owner should know (how to start
+  the agent without a service, lingering that failed, an agent that was stopped and not started again), also printed
+  to stderr; `linger` is whether systemd lingering is on (`null` without systemd, and when nothing changed);
+  `changed` is `false` only when `install` changed nothing (below); `binary` is `replaced` or `kept`. `--no-service`
+  skips the service (`service: "none"`); `--service-name` names the service (default `dev.pi.env` for launchd,
+  `pi-env` elsewhere), for several agents on one machine and for tests. `install` first stops the service and any
+  agent running with this state (and waits for it to exit), so the agent cannot write its old grant over a new one;
+  then it enrolls, replaces the binary and starts the service again. With `--no-service` a stopped agent stays stopped
+  (a note says so). If the enrollment fails, the previous service is started again.
+  - The binary: the installed one is replaced only when there is none, when `agent.json` records no `version`, or
+    when the running binary's version is newer: the release's dotted numbers compared, then, of one release, a build
+    of CI's (`1.10.0-build.202612181130`: `PI_ENV_BUILD` at build time, the commit's time in UTC to the minute; what
+    the Mac app and dl's pieces ship) after the release itself and the later build after the earlier one; any other
+    suffix is ignored.
+    An installed binary of the same or a newer version is kept, so two pi-envs on one machine (an app and a
+    checkout) never replace each other's binary back and forth. `--force` always replaces it; a development
+    checkout, which carries the release version, installs its build that way.
+  - Nothing changes when the enrollment is kept (no code, the same gateway, credentials present), the binary is
+    kept, `--name` is absent or the same, there is no `--force`, and the service `install` would set up (the same
+    kind, `none` with `--no-service`, and the same name) is installed and `running`: then `install` neither stops nor
+    restarts the agent, and prints `changed: false`, `binary: "kept"`, no `notes`. Running an installer again
+    leaves the agent's sessions alone.
+  - `--managed-by NAME` records who installed the agent in `agent.json` (`managedBy`; Pi Roam passes `pi-roam`, an
+    install by hand nothing). An install without it keeps the recorded value; a new value alone is recorded without
+    a restart. It changes only who cleans up: Pi Roam's server uninstall removes an agent it manages.
 - `enroll` only enrolls, and prints the same JSON without `service`, `notes` and `linger`. It refuses to enroll anew
   while an agent runs with this state; `install` restarts the agent instead.
 - `agent` runs the relay host in the foreground: what the service runs.
-- `status` prints `{enrolled, dataDir, stateDir, serverId, organizationId, gateway, name, publicOrigin, service: {kind, name,
-  state}, relay}`, where `service.state` is `running`, `stopped`, `not_installed` or `unknown` and `relay` is what the
+- `status` prints `{enrolled, dataDir, stateDir, serverId, organizationId, principalId, gateway, name, publicOrigin,
+  service: {kind, name, state}, relay, managedBy, version}` (each `null` when unknown), where `managedBy` and
+  `version` are what `agent.json` records, and `service.state` is `running`, `stopped`, `not_installed` or `unknown` and `relay` is what the
   agent last wrote to `status.json` (`{relay: "connecting"|"connected"|"retrying"|"revoked"|"stopped", error?, pid,
   serverId, updatedAt}`). An agent writes `stopped`, with the reason (`signal 15`, ...), when it exits.
-- `uninstall` stops and removes the service and, unless `--keep-state`, the data and state directories. It does not
-  remove the machine from Radius; the owner does that in the shell's Machines view, which also revokes its grant.
+- `uninstall` unregisters the machine, then stops and removes the service and, unless `--keep-state`, the data and
+  state directories, and prints `{"uninstalled": true, "stateRemoved", "unregistered"}`. To unregister, it stops the
+  agent (so it cannot refresh its token meanwhile) and revokes its own grant (RFC 7009):
+  `POST <gateway>/v1/oauth/revoke` with `token=<refresh token>`, `client_id=pi-env`,
+  `token_type_hint=refresh_token`; a 200 is done, and Radius signs the machine out, which removes it from the
+  Machines view. `unregistered` is `false` without an enrollment with credentials and with `--keep-registration`,
+  which skips this. A gateway that cannot be reached or answers anything but 200 fails the uninstall: nothing is
+  removed, the service is started again (an agent started without one stays stopped), and the error names `--force`. With `--force` the uninstall goes on, and
+  stderr says the machine stays listed at Radius (the owner removes it in Radius's Machines view).
 - `paths` prints the data and state directories and the Tools folder (where a deployment over SSH puts pi-env on this
   machine), one `name  path` line each, or with `--json` `{data, state, tools}`. It changes nothing.
 
@@ -80,15 +109,15 @@ Where they go is the platform's convention, as for every Pi tool ([paths.md](pat
 
 | directory | macOS | Linux, Android | Windows |
 |---|---|---|---|
-| data | `~/Library/Application Support/Pi/Env` | `~/.local/share/pi/env` | `%LOCALAPPDATA%\Pi\Env` |
-| state | `~/Library/Logs/Pi/Env` | `~/.local/state/pi/env` | `%LOCALAPPDATA%\Pi\Logs\Env` |
+| data | `~/Library/Application Support/Pi/env` | `~/.local/share/pi/env` | `%LOCALAPPDATA%\Pi\env` |
+| state | `~/Library/Logs/Pi/env` | `~/.local/state/pi/env` | `%LOCALAPPDATA%\Pi\logs\env` |
 
 `--state DIR` puts both in `DIR`, and the service then runs the agent with `--state DIR`. Both directories have mode
 0700. Every file is written atomically (a temporary file renamed over it).
 
 | file | directory | content |
 |---|---|---|
-| `agent.json` | data | `{gateway, serverId, organizationId, principalId, publicOrigin, name, service: {kind, name}}` |
+| `agent.json` | data | `{gateway, serverId, organizationId, principalId, publicOrigin, name, service: {kind, name}, managedBy?, version?}`: `managedBy` who installed the agent (`install --managed-by`), `version` the version of `bin/pi-env` |
 | `credentials.json` | data | `{access_token, refresh_token, expires_at}` (milliseconds since the epoch), mode 0600 |
 | `forwards.json` | data | `{forwards: [{id, port, name?, public?, tag?}]}` |
 | `bin/pi-env` | data | the installed binary the service runs |
@@ -97,7 +126,7 @@ Where they go is the platform's convention, as for every Pi tool ([paths.md](pat
 | `agent.log` | state | the agent's log, moved to `agent.log.1` at 1 MiB (one generation kept) |
 
 On Linux and Android pi-env reads no `XDG_*` variable: every command must find the enrollment, whether it runs from
-a login shell, a plain `ssh host command` (how p2 runs `status` and `install`), cron or a service manager, and each of
+a login shell, a plain `ssh host command` (how a client runs `status` and `install`), cron or a service manager, and each of
 those sets the variables differently, if at all. Following them would let one shell enroll the machine a second time
 and another's `uninstall` remove nothing. An `XDG_DATA_HOME` or `XDG_STATE_HOME` that would put the directories
 elsewhere is named in a warning (stderr; the agent's log for the agent). macOS reads no variable, and Windows'
@@ -113,7 +142,7 @@ puts the next one in the Tools folder.
 
 ## Relay host
 
-The agent ports the host side of p2's brain (`apps/p2/plugins/radius/brain.ts`) to Rust, with the relay protocol of
+The agent is a host on Radius's relay, with the relay protocol of
 Radius (`packages/gateway/src/servers/protocol.ts`).
 
 - It connects `wss://<gateway>/v1/servers/<serverId>/connect?replace=1&name=<name>` with `Authorization: Bearer
@@ -159,12 +188,12 @@ killed, as on the end of stdin. Stopping the agent (SIGTERM, SIGINT, SIGHUP) kil
 Sessions are independent; each runs on threads of its own, as `serve` does (no async runtime).
 
 Env channel sessions have the operations `forwards`, `forwardSet` and `forwardRemove` ([protocol.md](protocol.md),
-"Forwards"), and `hello.features` lists `forwards`.
+"Forwards"), and `hello.features` lists `forwards`. Their `hello.exe` names the agent's binary (the service runs
+`<data>/bin/pi-env`), which a client runs with `process` to start `pi-env http` ([http.md](http.md)).
 
 ### Forward proxy
 
-A channel naming a forward goes to `localhost:<port>` of that forward (127.0.0.1 first, then ::1), as p2's
-`#openForward` does:
+A channel naming a forward goes to `localhost:<port>` of that forward (127.0.0.1 first, then ::1):
 
 - An unknown forward answers 404 "This port forward does not exist (any more)." (HTTP) or is refused with 1008
   (WebSocket). An anonymous channel (no principal, from the public `pub--` origin) reaches only forwards marked public;
@@ -218,6 +247,15 @@ the socket's lock.
 | Windows | scheduled task `<name>` at logon of the current user (`InteractiveToken`, no time limit, restart on failure every minute), created from UTF-16 task XML with `schtasks /Create /XML`, started with `schtasks /Run` | **unvalidated**: compiles (clippy for x86_64-pc-windows-msvc); a console window may show while the agent runs |
 | Android (Termux) | `~/.termux/boot/<name>` (needs the Termux:Boot app) and a start now, detached; no restart after a crash | **unvalidated**: compiles (clippy for aarch64-linux-android) |
 
+The Mac app's permissions (macOS): the privacy system counts a launchd job as the program launchd started, also after an
+exec. So when the Pi Roam app is installed, `install` makes the LaunchAgent start the app's executable, which execs
+the agent: `Pi Roam.app/Contents/MacOS/Pi Roam --pi-env-agent <data>/bin/pi-env agent`. Prompts then name Pi Roam, and
+what a person allowed it holds for the agent and what it runs. Nothing else differs: the same job, label and process.
+`install` looks for `Pi Roam.app`, then `Pi Roam Dev.app`, in `~/Applications`, then `/Applications`, and takes the
+first whose `Info.plist` has `PiEnvAgent` (an older app would open its window). It decides only when it writes the
+LaunchAgent: an app installed later is used from the next pi-env update or `install --force`, and once the app is
+deleted or moved, the agent doesn't start until `install` runs again, which a Pi Roam server does at its start.
+
 Login environment (POSIX): a service starts with a bare environment (launchd's PATH is `/usr/bin:/bin:/usr/sbin:/sbin`).
 At startup, before any other thread, the agent runs `$SHELL -l -c 'env -0'` (the shell from `SHELL`, else the password
 database, else `/bin/sh`; stdin from `/dev/null`) and takes that environment as its own, so commands see the PATH an
@@ -231,7 +269,7 @@ this on every start, whether or not a service started it, so changes to the logi
   "Enrollment") instead of always using a new server ID.
 - `install --service-name NAME` is an addition: tests need a label of their own, and it allows several agents per user.
   `agent.json` records the service (`service: {kind, name}`) so `status` and `uninstall` find it.
-- Forward URLs have no trailing slash (p2's own forward views add one).
+- Forward URLs have no trailing slash.
 - `forwards` items always carry `public` (a boolean); `url` and `publicUrl` are absent while the machine's origin is
   unknown.
 - The login environment is captured on every POSIX start of `agent`, not only under a service.
