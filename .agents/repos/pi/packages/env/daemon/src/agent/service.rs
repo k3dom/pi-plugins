@@ -31,6 +31,11 @@ pub fn install(state: &State, name: Option<&str>) -> Result<Installed, String> {
     platform::install(state, name)
 }
 
+/// The name `install` gives the service without `--service-name`: `dev.pi.env` for launchd, else `pi-env`.
+pub fn default_name() -> &'static str {
+    platform::DEFAULT_NAME
+}
+
 /// Stop the service, so its binary can be replaced; it is started again by `install`.
 pub fn stop(state: &State, record: &ServiceRecord) {
     match record.kind.as_str() {
@@ -199,18 +204,31 @@ fn write(path: &Path, text: &[u8]) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod platform {
     //! A LaunchAgent in `~/Library/LaunchAgents`, loaded into the user's GUI domain (or the user domain without a
-    //! GUI session, as over SSH).
+    //! GUI session, as over SSH). With the Pi Roam app installed it starts the app's executable, which execs the agent:
+    //! macOS's privacy system counts a job as the program launchd started, so the agent has the app's permissions.
 
     use super::*;
     use std::path::PathBuf;
     use std::time::Duration;
 
-    const DEFAULT_LABEL: &str = "dev.pi.env";
+    pub const DEFAULT_NAME: &str = "dev.pi.env";
+
+    /// The app's names: the release's, then the dev build's.
+    const APPS: [&str; 2] = ["Pi Roam", "Pi Roam Dev"];
 
     pub fn install(state: &State, name: Option<&str>) -> Result<Installed, String> {
-        let label = name.unwrap_or(DEFAULT_LABEL).to_string();
+        let label = name.unwrap_or(DEFAULT_NAME).to_string();
         let plist = plist_path(&label);
-        let arguments: String = std::iter::once(state.binary().to_string_lossy().into_owned())
+        let folders = [
+            PathBuf::from(crate::sys::home()).join("Applications"),
+            "/Applications".into(),
+        ];
+        let launcher = app(&folders)
+            .map(|app| vec![app.to_string_lossy().into_owned(), "--pi-env-agent".into()]);
+        let arguments: String = launcher
+            .into_iter()
+            .flatten()
+            .chain([state.binary().to_string_lossy().into_owned()])
             .chain(agent_args(state))
             .map(|argument| format!("\t\t<string>{}</string>\n", escape(&argument)))
             .collect();
@@ -238,6 +256,32 @@ mod platform {
             notes: Vec::new(),
             linger: None,
         })
+    }
+
+    /// The executable of the first app in `folders` that runs the agent: its Info.plist says `PiEnvAgent`. An older
+    /// app would open its window instead.
+    fn app(folders: &[PathBuf]) -> Option<PathBuf> {
+        folders
+            .iter()
+            .flat_map(|folder| APPS.map(|name| (folder.join(format!("{name}.app/Contents")), name)))
+            .find(|(contents, _)| {
+                let info = contents.join("Info.plist");
+                info.exists()
+                    && run(
+                        "/usr/bin/plutil",
+                        &[
+                            "-extract",
+                            "PiEnvAgent",
+                            "raw",
+                            "-o",
+                            "-",
+                            &info.to_string_lossy(),
+                        ],
+                    )
+                    .is_ok_and(|value| value.trim() == "true")
+            })
+            .map(|(contents, name)| contents.join("MacOS").join(name))
+            .filter(|executable| executable.is_file())
     }
 
     pub fn stop(_state: &State, record: &ServiceRecord) {
@@ -307,6 +351,42 @@ mod platform {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn add_app(folder: &Path, name: &str, keys: &str) -> PathBuf {
+            let contents = folder.join(format!("{name}.app/Contents"));
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::write(
+                contents.join("Info.plist"),
+                format!("<plist version=\"1.0\"><dict>{keys}</dict></plist>"),
+            )
+            .unwrap();
+            let executable = contents.join("MacOS").join(name);
+            std::fs::write(&executable, "").unwrap();
+            executable
+        }
+
+        #[test]
+        fn finds_the_app_that_runs_the_agent() {
+            let root = std::env::temp_dir().join(format!("pi-env-apps-{}", std::process::id()));
+            let folders = [root.join("home"), root.join("system")];
+            let runs = "<key>PiEnvAgent</key><true/>";
+            assert_eq!(app(&folders), None);
+            // An older app has no such key.
+            add_app(&folders[0], "Pi Roam", "");
+            assert_eq!(app(&folders), None);
+            let dev = add_app(&folders[1], "Pi Roam Dev", runs);
+            assert_eq!(app(&folders), Some(dev));
+            let release = add_app(&folders[1], "Pi Roam", runs);
+            assert_eq!(app(&folders), Some(release.clone()));
+            std::fs::remove_file(release).unwrap();
+            assert_eq!(app(&folders), None);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -316,7 +396,7 @@ mod platform {
     use super::*;
     use std::path::PathBuf;
 
-    const DEFAULT_NAME: &str = "pi-env";
+    pub const DEFAULT_NAME: &str = "pi-env";
 
     /// How to start the agent without a user systemd.
     fn manual_notes(state: &State) -> Vec<String> {
@@ -433,7 +513,7 @@ mod platform {
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
 
-    const DEFAULT_NAME: &str = "pi-env";
+    pub const DEFAULT_NAME: &str = "pi-env";
 
     pub fn install(state: &State, name: Option<&str>) -> Result<Installed, String> {
         let name = name.unwrap_or(DEFAULT_NAME).to_string();
@@ -514,7 +594,7 @@ mod platform {
 
     use super::*;
 
-    const DEFAULT_NAME: &str = "pi-env";
+    pub const DEFAULT_NAME: &str = "pi-env";
 
     pub fn install(state: &State, name: Option<&str>) -> Result<Installed, String> {
         let name = name.unwrap_or(DEFAULT_NAME).to_string();

@@ -1304,6 +1304,12 @@ export const makeProtocolSocket = (options?: {
   readonly pingInterval?: Duration.Input | undefined
   readonly pingTimeout?: Duration.Input | undefined
   readonly retryTransientErrors?: boolean | undefined
+  /**
+   * Reconnects after socket errors. Defaults to exponential backoff from
+   * 500 millis, capped at 5 seconds, without limit. Once the schedule ends,
+   * every later request fails with the last error until the protocol is
+   * rebuilt.
+   */
   readonly retryPolicy?: Schedule.Schedule<any, Socket.SocketError> | undefined
   /**
    * Runs for each retried `SocketOpenError` when `retryTransientErrors` is enabled.
@@ -1339,7 +1345,7 @@ export const makeProtocolSocket = (options?: {
     // Encode each ping with the current connection's parser.
     const pinger = supportsControlMessages
       ? yield* makePinger(Effect.suspend(() => writer.write(parser.encode(constPing)!)), options)
-      : { timeout: Effect.never, reset: constVoid, onFrame: constVoid }
+      : { timeout: Effect.never, reset: constVoid, onOpen: constVoid, onFrame: constVoid }
     const onPingTimeout = Effect.ignoreCause(options?.onPingTimeout ?? Effect.void, {
       log: true,
       message: "RpcClient onPingTimeout hook failed"
@@ -1361,7 +1367,7 @@ export const makeProtocolSocket = (options?: {
       })
     }
 
-    const processData = (data: Uint8Array | string): Effect.Effect<void> => {
+    const processData = (data: Uint8Array | string): Effect.Effect<void, Socket.SocketError> => {
       try {
         const responses = parser.decode(data) as Array<FromServerEncoded>
         if (responses.length === 0) return Effect.void
@@ -1386,16 +1392,15 @@ export const makeProtocolSocket = (options?: {
           },
           step: constVoid
         })
-      } catch (defect) {
-        return broadcast({
-          _tag: "ClientProtocolError",
-          error: new RpcClientError({
-            reason: new RpcClientDefect({
-              message: "Error decoding message",
-              cause: defect
-            })
-          })
-        })
+      } catch (cause) {
+        // The rest of the stream cannot be framed, so reconnect now.
+        const fail = Effect.fail(new Socket.SocketError({ reason: new Socket.SocketReadError({ cause }) }))
+        return Effect.andThen(
+          Effect.logError("Error decoding RPC message", cause),
+          Predicate.isTagged(cause, "MaxBufferSizeExceeded")
+            ? Effect.andThen(Effect.ignore(writer.write(new Socket.CloseEvent(1009))), fail)
+            : fail
+        )
       }
     }
 
@@ -1407,6 +1412,7 @@ export const makeProtocolSocket = (options?: {
         const { pull } = yield* socket.reader
         currentError = undefined
         connected = true
+        pinger.onOpen()
         if (Option.isSome(hooks)) {
           yield* hooks.value.onConnect
         }
@@ -1512,31 +1518,40 @@ const makePinger = Effect.fnUntraced(function*<A, E, R>(writePing: Effect.Effect
   const clock = yield* Clock.Clock
   const interval = options?.pingInterval ?? "5 seconds"
   const timeoutMillis = Duration.toMillis(options?.pingTimeout ?? interval)
-  let lastSeen = clock.currentTimeMillisUnsafe()
+  let lastSeen = 0
   let awaitingResponse = false
-  const latch = Latch.makeUnsafe()
+  let open = false
   const onFrame = () => {
     lastSeen = clock.currentTimeMillisUnsafe()
     awaitingResponse = false
   }
+  const onOpen = () => {
+    onFrame()
+    open = true
+  }
   const reset = () => {
     onFrame()
-    latch.closeUnsafe()
+    open = false
   }
-  yield* Effect.suspend((): Effect.Effect<void, E, R> => {
-    // A late tick must send a ping before it can declare the connection silent.
-    // Keep the timeout measured from the last frame, including for custom timeouts.
-    if (awaitingResponse && clock.currentTimeMillisUnsafe() - lastSeen > timeoutMillis) return latch.open
-    awaitingResponse = true
-    return writePing
-  }).pipe(
-    Effect.delay(interval),
-    Effect.ignore,
-    Effect.forever,
-    Effect.interruptible,
-    Effect.forkScoped
-  )
-  return { timeout: latch.await, reset, onFrame } as const
+  // Pings for one connection attempt, succeeding once the server is silent.
+  const timeout = Effect.gen(function*() {
+    let ping: Fiber.Fiber<void> | undefined
+    while (true) {
+      yield* Effect.sleep(interval)
+      const writing = ping !== undefined && ping.pollUnsafe() === undefined
+      // A late tick must send a ping before it can declare the connection silent.
+      // Keep the timeout measured from the last frame, including for custom timeouts.
+      // A write that is still waiting for the socket to open is not silence.
+      if (
+        awaitingResponse && (open || !writing) &&
+        clock.currentTimeMillisUnsafe() - lastSeen > timeoutMillis
+      ) return
+      awaitingResponse = true
+      // Forked, as a stalled peer can block the write and must still time out.
+      if (!writing) ping = yield* Effect.forkChild(Effect.ignore(writePing), { startImmediately: true })
+    }
+  })
+  return { timeout, reset, onOpen, onFrame } as const
 })
 
 /**
@@ -1550,7 +1565,25 @@ const makePinger = Effect.fnUntraced(function*<A, E, R>(writePing: Effect.Effect
  * The timeout is checked on each ping tick; any decoded frame counts as liveness.
  * No pings are sent when the `RpcSerialization` does not support control
  * messages, such as strict JSON-RPC.
- * `retryPolicy` configures retries after socket errors.
+ *
+ * **Example** (Stopping when the server rejects the credentials)
+ *
+ * ```ts
+ * import { Schedule } from "effect"
+ * import { RpcClient } from "effect/rpc"
+ * import type { Socket } from "effect/socket"
+ *
+ * // NodeWS reports the HTTP status. Browsers can receive close code 4401.
+ * const isRejected = ({ reason }: Socket.SocketError) =>
+ *   (reason._tag === "SocketOpenError" && reason.status === 401) ||
+ *   (reason._tag === "SocketCloseError" && reason.code === 4401)
+ *
+ * const ProtocolLive = RpcClient.layerProtocolSocket({
+ *   retryPolicy: Schedule.spaced("1 second").pipe(
+ *     Schedule.while(({ input }: { readonly input: Socket.SocketError }) => !isRejected(input))
+ *   )
+ * })
+ * ```
  *
  * @stability unstable
  * @category layers
@@ -1560,6 +1593,12 @@ export const layerProtocolSocket = (options?: {
   readonly pingInterval?: Duration.Input | undefined
   readonly pingTimeout?: Duration.Input | undefined
   readonly retryTransientErrors?: boolean | undefined
+  /**
+   * Reconnects after socket errors. Defaults to exponential backoff from
+   * 500 millis, capped at 5 seconds, without limit. Once the schedule ends,
+   * every later request fails with the last error until the protocol is
+   * rebuilt.
+   */
   readonly retryPolicy?: Schedule.Schedule<any, Socket.SocketError> | undefined
   /**
    * Runs for each retried `SocketOpenError` when `retryTransientErrors` is enabled.

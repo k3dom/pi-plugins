@@ -505,6 +505,21 @@ const pathIn = (
   return undefined
 }
 
+/**
+ * What a simulated `click` sends: `scene.pointer`, as a single click.
+ *
+ * @internal
+ */
+export const click: Html.ClickPayload = { ...scene.pointer, clickCount: 1 }
+
+/**
+ * What a simulated click's `mousedown` and `mouseup` send: `click`, without a
+ * pointer id, as a browser's mouse events.
+ *
+ * @internal
+ */
+export const mouse: Html.ClickPayload = { ...click, pointerId: -1 }
+
 /** @internal */
 export const inputPayload = (
   node: Locator.Node,
@@ -672,6 +687,17 @@ const declarations = (style = ""): Record<string, string> => {
 /** Custom properties keep their case; other dashed names ignore case. */
 const styleProperty = (name: string): string => name.includes("-") ? written(name) : cssProperty(name)
 
+const checkDisabled = (expected = true) =>
+  scene.single((node, root) => {
+    const disabled = isDisabled(
+      node,
+      [...(pathIn(root, node) ?? [])].reverse()
+    )
+    return disabled === expected
+      ? undefined
+      : `it is ${disabled ? "disabled" : "enabled"}`
+  })
+
 /** @internal */
 export const matchers = {
   ...scene.matchers,
@@ -695,16 +721,8 @@ export const matchers = {
             : "unchecked"
         }`
     }),
-  toBeDisabled: (expected = true) =>
-    scene.single((node, root) => {
-      const disabled = isDisabled(
-        node,
-        [...(pathIn(root, node) ?? [])].reverse()
-      )
-      return disabled === expected
-        ? undefined
-        : `it is ${disabled ? "disabled" : "enabled"}`
-    }),
+  toBeDisabled: checkDisabled,
+  toBeEnabled: () => checkDisabled(false),
   toHaveAccessibleName: (expected: string | RegExp) =>
     scene.single((node, root) => {
       const name = HtmlLocator.nameOf(root, node)

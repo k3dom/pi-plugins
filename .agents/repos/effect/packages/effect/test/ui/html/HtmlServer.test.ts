@@ -1431,14 +1431,9 @@ describe("HtmlServer", { concurrent: false }, () => {
         expect.objectContaining({ path: "/Parent/Broken[b]", in: "view" })
       ])
       expect(builds).toBe(0)
-      // Only update's Commands are logged and reported, its interrupt included. init's was dropped silently.
+      // Only update's Command is logged and reported. Its interrupt is ignored, and init's was dropped silently.
       const dropped = log.entries().filter((entry) => entry._tag === "CommandDropped")
       expect(dropped).toEqual([
-        expect.objectContaining({
-          path: "/Parent/Child[a]",
-          name: "Track",
-          reason: "server"
-        }),
         expect.objectContaining({
           path: "/Parent/Child[a]",
           name: "Track",
@@ -1446,11 +1441,6 @@ describe("HtmlServer", { concurrent: false }, () => {
         })
       ])
       expect(problems).toEqual([
-        expect.objectContaining({
-          _tag: "ServerCommandIssued",
-          path: "/Parent/Child[a]",
-          command: "Track"
-        }),
         expect.objectContaining({
           _tag: "ServerCommandIssued",
           path: "/Parent/Child[a]",
@@ -1524,6 +1514,66 @@ describe("HtmlServer", { concurrent: false }, () => {
           name: "Log",
           index: 0
         }])
+      }))
+    }))
+
+  it.effect("drops a props update's interrupt and skipOnServer Command silently, and the browser runs it", () =>
+    Effect.gen(function*() {
+      const started: Array<string> = []
+      // Never succeeds, so it also type-checks the markers against a never-succeeding Command.
+      const Track = Command.make(
+        "Track",
+        { args: { order: Schema.String } },
+        ({ order }) => Effect.andThen(Effect.sync(() => started.push(order)), Effect.never)
+      )
+      const Load = Command.make("Load", { args: {} }, () => Effect.never)
+      const ReaderMessage = UiSchema.TaggedEnum({ Switched: { order: Schema.String } })
+      const Reader = Html.component({
+        name: "Reader",
+        props: Schema.Struct({ order: Schema.String }),
+        model: Schema.String,
+        message: ReaderMessage,
+        events: Schema.Literal("ready")
+      }).make({
+        init: ($) => $.set($.props.order).emit("ready"),
+        onPropsChange: ({ order }) => ReaderMessage.Switched({ order }),
+        update: ($, { order }) =>
+          $.set(order)
+            .run(Command.interrupt(Track))
+            .run(Track.make({ order }).pipe(Command.skipOnServer))
+            .run(Load.make()),
+        view: (h, order) => h.p(order)
+      })
+      // The reader's event switches the order, so its props change during the render.
+      const Message = UiSchema.TaggedEnum({ Switch: {} })
+      const Parent = Html.component({
+        name: "Parent",
+        model: Schema.String,
+        message: Message
+      }).make({
+        init: () => "order-1",
+        update: () => "order-2",
+        view: (h, order) => h.div(Reader(h, { key: "r", props: { order }, onEmit: () => Message.Switch() }))
+      })
+
+      const log = MessageLog.makeMemory({ size: 100 })
+      const problems: Array<Query.Problem.Any> = []
+      yield* HtmlServer.renderToHtml(Parent, {}).pipe(
+        Effect.provideService(MessageLog.MessageLog, log),
+        Effect.provideService(Query.Problems, (problem) => problems.push(problem))
+      )
+      expect(started).toEqual([])
+      expect(problems).toEqual([
+        expect.objectContaining({ _tag: "ServerCommandIssued", command: "Load" })
+      ])
+      expect(
+        log.entries().flatMap((entry) => entry._tag === "CommandDropped" ? [entry.name] : [])
+      ).toEqual(["Track", "Load"])
+
+      yield* hosted(Effect.gen(function*() {
+        yield* TestHost.mount(Parent, {})
+        yield* TestHost.settle
+        expect(started).toEqual(["order-2"])
       }))
     }))
 
@@ -2758,6 +2808,29 @@ describe("HtmlServer", { concurrent: false }, () => {
       yield* TestHost.settle
       expect(result.container.textContent).toBe("mounted")
     })))
+
+  it.effect("judges adoption before onMount changes the DOM synchronously", () =>
+    hosted(Effect.gen(function*() {
+      const Highlight = Mount.make("Highlight", {}, (element: Element) =>
+        Effect.sync(() => {
+          const mark = element.ownerDocument.createElement("mark")
+          mark.textContent = element.textContent
+          element.replaceChildren(mark)
+          return Component.noop
+        }))
+      const Code = Html.component({
+        name: "Code",
+        model: Schema.Null,
+        message: Schema.Never
+      }).make({
+        init: () => null,
+        update: ($) => $.model,
+        view: (h) => h.code.onMount(Highlight()).children("let a")
+      })
+      const result = yield* ssr(Code, {})
+      expect(result.container.innerHTML).toBe("<code><mark>let a</mark></code>")
+    })))
+
   it.effect("keeps marker paths through the parser's normalisation of CR, NUL and lone surrogates", () =>
     Effect.gen(function*() {
       const Leaf = Html.component({
@@ -3712,6 +3785,24 @@ describe("HtmlServer", { concurrent: false }, () => {
         String(error),
         "/List: the client rebuilt the server's nodes instead of adopting them, starting at <li>"
       )
+    })))
+
+  it.effect("ssr() fails when hydration replaces the view's top-level element", () =>
+    hosted(Effect.gen(function*() {
+      let renders = 0
+      const Page = Html.component({
+        name: "Page",
+        model: Schema.Null,
+        message: Schema.Never
+      }).make({
+        init: () => null,
+        update: ($) => $.model,
+        view: (h) => renders++ === 0 ? h.main("same text") : h.section("same text")
+      })
+      const error = yield* Effect.flip(ssr(Page, {}))
+      assert.deepStrictEqual(error.problems, [
+        "/Page: the client rebuilt the server's nodes instead of adopting them, starting at <main>"
+      ])
     })))
 
   it.effect("renders deduplicated style tags with escaped CSP nonces from option or Reference", () =>
