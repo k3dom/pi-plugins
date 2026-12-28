@@ -9,9 +9,12 @@ on:
   pull_request:
     branches: [main]
 
+# A pull request checks its newest commit only. A push (main, a release tag) is never cancelled, and each push's commit
+# has a group of its own, as GitHub keeps one waiting run per group: every push's commit gets its own verdict, which
+# pi-roam-mac-release.yml needs of a commit to sign it.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-check:
@@ -60,6 +63,85 @@ jobs:
 
       - name: Check released changelog sections
         run: npm run check:released-changelogs
+
+  # Pi Roam's repository-wide checks: fast (seconds), and the ones a push straight to main has broken unseen
+  # (2026-12-14): plugin tests import only their own files and /v1* (api-surface), every mutation rule finds its line
+  # (mutation-paths), no strict assert takes a DOM element (assert-operands), every built-in message has German
+  # (catalogs), and the entry points export exactly what they pin (entry-points). Pi Roam needs Node 26.
+  pi-roam-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          # The newest Node 26, not the runner image's cached one, which can lag behind Pi Roam's floor
+          # (`engines.node`).
+          node-version: 26
+          check-latest: true
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Pi Roam repository checks
+        working-directory: apps/roam
+        run: >-
+          node --conditions=source --disable-warning=ExperimentalWarning --test --test-concurrency=1
+          test/api-surface.test.ts test/mutation-paths.test.ts test/assert-operands.test.ts
+          plugins/translations/test/catalogs.test.ts test/entry-points.test.ts
+          test/testing-register.test.ts test/plugin-api-boundary.test.ts test/plugin-kit.test.ts
+          test/plugin-scaffold.test.ts test/plugin-check.test.ts test/plugin-commands.test.ts
+          plugins/control/test/new-plugin.test.ts
+
+      # The type check covers the recipes and the example plugin; the example is the scaffold's output (regenerated
+      # into a scratch folder and compared, never written over) and its tests run as the recipes' do.
+      - name: Pi Roam check, recipes and the example plugin
+        working-directory: apps/roam
+        run: |
+          npm run check
+          npm run test:recipes
+          npm run test:examples
+          npm run examples:write -- --out "$RUNNER_TEMP/hello"
+          diff -r "$RUNNER_TEMP/hello" examples/hello
+
+  # Pi Roam's whole suite, browser tests included, over 32 machines: a job of this workflow, so whatever waits for CI
+  # (the release workflows, preview-packages.yml, whoever pushed) waits for it too. Not on pull requests: started by
+  # hand for a branch (pi-roam-tests.yml).
+  pi-roam-tests:
+    if: github.event_name == 'push'
+    # Workspace-relative as build-binaries.yml calls its own: actionlint refuses GitHub's `$/` form yet.
+    uses: ./.github/workflows/pi-roam-tests.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+
+  # The test hook (`/v1/testing/register`) leans on Node's experimental `stripTypeScriptTypes` and module hooks: its
+  # test also runs on Pi Roam's floor (`engines.node`), which is also the release's pinned Node (pi-roam-release.yml's
+  # NODE_VERSION), beside the current Node 26 above. When the two part, list both.
+  pi-roam-register-floor:
+    name: pi-roam-register-floor (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [26.15.1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: The test hook on Node ${{ matrix.node }}
+        working-directory: apps/roam
+        run: node --disable-warning=ExperimentalWarning --test test/testing-register.test.ts
 
   # Tests are split across parallel jobs so the slowest suites do not run back to back. macOS runs the same suites
   # through test.sh, as a local run there does (isolated home, a deep TMPDIR): file watching (FSEvents), socket path
